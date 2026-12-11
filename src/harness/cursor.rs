@@ -1,6 +1,6 @@
 use super::claude::{checked_input, chunks, raw_input, truthy};
 use crate::core::event::{GuardAction, Harness, HookEvent};
-use crate::guards::{bigread, gitguard, safebash, session, verify};
+use crate::guards::{bigread, gitguard, quota, safebash, session, verify};
 use serde_json::{Value, json};
 
 fn permission(action: GuardAction) -> Value {
@@ -54,6 +54,7 @@ fn dispatch(ev: HookEvent, mut p: Value) -> Value {
                 "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "ApplyPatch" => {
                     gitguard::check(&p)
                 }
+                n if quota::is_t3_delegate_tool(n) => quota::delegate_hook(&p, Harness::Cursor),
                 _ => GuardAction::Allow,
             };
             return permission(action);

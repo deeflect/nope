@@ -9,13 +9,7 @@ pub(super) fn pre(p: &Value) -> GuardAction {
         return action;
     }
     let name = p["tool_name"].as_str().unwrap_or("");
-    if let Some((server, tool)) = name.rsplit_once("__")
-        && matches!(
-            server,
-            "mcp__t3-code" | "mcp__t3_code" | "mcp__t3-code_direct" | "mcp__t3_code_direct"
-        )
-        && matches!(tool, "delegate_task" | "tool_call")
-    {
+    if quota::is_t3_delegate_tool(name) {
         return quota::delegate_hook(p, Harness::Codex);
     }
     GuardAction::Allow

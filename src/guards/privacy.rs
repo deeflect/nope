@@ -603,6 +603,7 @@ fn decision(
     event: &Value,
     l: &[String],
 ) -> Option<(PrivacyOutcome, &'static str, Kinds)> {
+    let empty_obj = json!({});
     let (tool, args) = if h == Harness::Agy {
         let call = &event["toolCall"];
         let name = call["name"].as_str().filter(|s| !s.is_empty())?;
@@ -616,13 +617,18 @@ fn decision(
                 | "replace_file_content"
                 | "multi_replace_file_content"
         );
+        let raw_args = if call["args"].is_null() {
+            &empty_obj
+        } else {
+            &call["args"]
+        };
         (
             if local {
                 "Read".into()
             } else {
                 format!("agy:{name}")
             },
-            &call["args"],
+            raw_args,
         )
     } else {
         (

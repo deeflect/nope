@@ -28,6 +28,18 @@ use regex::Regex;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 use std::{collections::HashSet, fs, path::Path, sync::LazyLock};
+fn unwrap_t3_user_request(s: &str) -> String {
+    if let Some(start) = s.rfind("<user_request>") {
+        let after = &s[start + "<user_request>".len()..];
+        if let Some(end) = after.find("</user_request>") {
+            let inner = after[..end].trim();
+            if !inner.is_empty() {
+                return inner.to_owned();
+            }
+        }
+    }
+    s.to_owned()
+}
 pub(super) fn prompt_text(p: &Value, parts: bool) -> Option<String> {
     for k in [
         "prompt",
@@ -38,7 +50,7 @@ pub(super) fn prompt_text(p: &Value, parts: bool) -> Option<String> {
         "text",
     ] {
         if let Some(s) = p[k].as_str().filter(|s| !s.trim().is_empty()) {
-            return Some(s.into());
+            return Some(unwrap_t3_user_request(s));
         }
         if parts && let Some(arr) = p[k].as_array() {
             let text = arr
@@ -49,7 +61,7 @@ pub(super) fn prompt_text(p: &Value, parts: bool) -> Option<String> {
                 .collect::<Vec<_>>()
                 .join("\n");
             if !text.is_empty() {
-                return Some(text);
+                return Some(unwrap_t3_user_request(&text));
             }
         }
     }

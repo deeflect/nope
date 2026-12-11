@@ -35,6 +35,7 @@ fn isolated(name: &str) -> bool {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env_remove("CODEX_SESSION_ID")
         .env_remove("CODEX_THREAD_ID")
+        .env_remove("T3CODE_THREAD_ID")
         .output()
         .unwrap();
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
@@ -384,7 +385,18 @@ fn result_proof_requires_completed_exit() {
             json!({"output":"Process exited with code 0\n"}),
             false,
         ),
-        (Harness::Codex, json!("Process exited with code 0\n"), false),
+        (Harness::Codex, json!("Process exited with code 0\n"), true),
+        (
+            Harness::Codex,
+            json!("Chunk ID: abc\nWall time: 0.2 seconds\nProcess exited with code 0\nOutput:\nok"),
+            true,
+        ),
+        (Harness::Codex, json!("Process exited with code 1\nFAIL"), false),
+        (
+            Harness::Codex,
+            json!("Chunk ID: abc\nWall time: 0.1 seconds\nProcess running with session ID 99\nOutput:\nProcess exited with code 0\n"),
+            false,
+        ),
         (
             Harness::Codex,
             json!({"exit_code":1,"output":"Process exited with code 0\n"}),
@@ -718,4 +730,43 @@ fn post_large_output_and_doom_loop_nudges() {
         post::check(&edit, Harness::Claude, false),
         GuardAction::Allow
     );
+}
+#[test]
+fn t3_stop_advisory_multirepo_and_python_check_scripts() {
+    if !isolated("t3_stop_advisory_multirepo_and_python_check_scripts") {
+        return;
+    }
+    for cmd in [
+        "python3 validate_recipe.py",
+        "python3 scripts/dna_check.py",
+        "python3 check_all.py",
+        "python3 tool.py --selftest",
+        "python3 tool.py --self-test",
+    ] {
+        assert!(verify::check_command(cmd), "expected check: {cmd}");
+    }
+    assert!(!verify::check_command("python3 app.py"));
+
+    // Multi-repo: session cwd is repo A, edits happen in repo B, check passes repo B via --manifest-path.
+    let d = TempDir::new().unwrap();
+    let a = repo(d.path(), "a");
+    let b = repo(d.path(), "b");
+    let p_a = json!({"session_id":"multi","cwd":a});
+    let p_b = json!({"session_id":"multi","cwd":a,"tool_input":{"file_path":b.join("a.rs")}});
+    gitguard::baseline(&p_a);
+    gitguard::baseline(&p_b);
+    edits(&b, "changed-b");
+    check(
+        &p_a,
+        &format!("cargo test --manifest-path {}", b.join("Cargo.toml").display()),
+        json!({"exit_code":0}),
+        Harness::Claude,
+    );
+    assert_eq!(verify::check_stop(&p_a), GuardAction::Allow);
+
+    // Inside T3 Code, unverified Stop returns non-blocking Context instead of Block.
+    edits(&b, "unverified-b");
+    unsafe { env::set_var("T3CODE_THREAD_ID", "thread-123") };
+    assert!(context(&p_a).contains("VERIFICATION CHECK"));
+    unsafe { env::remove_var("T3CODE_THREAD_ID") };
 }

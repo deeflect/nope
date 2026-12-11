@@ -984,3 +984,126 @@ fn prompt_events_emit_one_message_in_each_native_schema() {
         }
     }
 }
+
+#[test]
+fn t3_code_hooks_cover_call_mcp_tool_prompt_unwrap_null_args_and_nonblocking_stop() {
+    let mut f = Fixture::new();
+    f.1.push(("T3CODE_THREAD_ID", "thread-t3-1"));
+
+    // 1. AGY call_mcp_tool delegates (direct and via tool_call) are intercepted.
+    let bad_delegate = json!({"task":"build","target":{"providerInstanceId":"codex","model":"gpt-6.3-astra"}});
+    let direct = f.agy(
+        "call_mcp_tool",
+        json!({"ServerName":"t3-code","ToolName":"delegate_task","Arguments":bad_delegate}),
+    );
+    assert_eq!(direct["decision"], "deny");
+    assert!(direct["reason"].as_str().unwrap().contains("reasoningEffort"));
+
+    let wrapped = f.agy(
+        "call_mcp_tool",
+        json!({"ServerName":"t3-code","ToolName":"tool_call","Arguments":{"name":"delegate_task","arguments":bad_delegate}}),
+    );
+    assert_eq!(wrapped["decision"], "deny");
+    assert!(wrapped["reason"].as_str().unwrap().contains("reasoningEffort"));
+
+    // 2. Cursor delegate_task is intercepted too.
+    let cur = out_json(f.event(
+        "cursor",
+        "pre-tool-use",
+        json!({"tool_name":"mcp__t3-code__delegate_task","tool_input":bad_delegate}),
+    ));
+    assert_eq!(cur["permission"], "deny");
+    assert!(cur["agent_message"].as_str().unwrap().contains("reasoningEffort"));
+
+    // 3. AGY zero-arg MCP call (omitted/null args) passes privacy; array args still fail closed.
+    let ok_zero = out_json(f.event(
+        "agy",
+        "pre-tool-use",
+        json!({"conversationId":"a","workspacePaths":[f.0.path()],"stepIdx":1,"toolCall":{"name":"orchestrator_capabilities"}}),
+    ));
+    assert_eq!(ok_zero["decision"], "allow");
+    let bad_arr = out_json(f.event(
+        "agy",
+        "pre-tool-use",
+        json!({"conversationId":"a","workspacePaths":[f.0.path()],"stepIdx":1,"toolCall":{"name":"orchestrator_capabilities","args":[]}}),
+    ));
+    assert_eq!(bad_arr["decision"], "deny");
+
+    // 4. T3 <t3_code_instructions> wrapper is stripped before kick/dump checks.
+    let t3_wrapped = format!(
+        "<t3_code_instructions>\n{}\n</t3_code_instructions>\n\n<user_request>\nmake it better\n</user_request>",
+        "line: info detail\n".repeat(50)
+    );
+    let mut child = f
+        .cmd()
+        .args(["hook", "claude", "user-prompt-submit"])
+        .env("NOPE_HEADLESS", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            json!({"session_id":"t3-wrap","cwd":f.0.path(),"prompt":t3_wrapped})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let pv = out_json(child.wait_with_output().unwrap());
+    let ctx = pv["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or("");
+    assert!(ctx.contains("Done when:"), "expected kick nudge, got: {ctx}");
+    assert!(!ctx.contains("Pasted dump"), "unexpected dump nudge: {ctx}");
+
+    // 5. Inside T3 Code, Stop hook does not block/double-post on AGY, Claude, or Cursor.
+    let repo_dir = f.path("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.name", "Fix"][..],
+        &["config", "user.email", "fix@example.test"][..],
+    ] {
+        assert!(Command::new("git").current_dir(&repo_dir).args(args).status().unwrap().success());
+    }
+    for name in ["a.rs", "b.py", "c.ts"] {
+        write(&repo_dir.join(name), "base");
+    }
+    assert!(Command::new("git").current_dir(&repo_dir).args(["add", "."]).status().unwrap().success());
+    assert!(Command::new("git").current_dir(&repo_dir).args(["commit", "-qm", "base"]).status().unwrap().success());
+
+    let agy_start = json!({"conversationId":"t3-stop-agy","workspacePaths":[&repo_dir]});
+    out_json(f.event("agy", "session-start", agy_start.clone()));
+    for name in ["a.rs", "b.py", "c.ts"] {
+        write(&repo_dir.join(name), "edited");
+    }
+    let agy_stop = out_json(f.event("agy", "stop", agy_start.clone()));
+    assert_eq!(agy_stop["decision"], "allow");
+    let agy_next = out_json(f.event("agy", "pre-invocation", agy_start));
+    assert!(
+        agy_next
+            .pointer("/injectSteps/0/systemMessage/systemMessage")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("VERIFICATION CHECK")
+    );
+
+    let claude_start = json!({"session_id":"t3-stop-claude","cwd":&repo_dir});
+    let _ = f.event("claude", "session-start", claude_start.clone());
+    for name in ["a.rs", "b.py", "c.ts"] {
+        write(&repo_dir.join(name), "edited-2");
+    }
+    let claude_stop = f.event("claude", "stop", claude_start);
+    assert_eq!(claude_stop.status.code(), Some(0));
+    let claude_json: Value = serde_json::from_slice(&claude_stop.stdout).unwrap();
+    assert!(
+        claude_json["systemMessage"]
+            .as_str()
+            .unwrap_or("")
+            .contains("VERIFICATION CHECK")
+    );
+}

@@ -122,6 +122,12 @@ pub fn is_headless() -> bool {
     env_var("NOPE_HEADLESS").ok().as_deref() == Some("1")
 }
 
+/// True inside a T3 Code thread (where blocking Stop hooks double-post streamed UI replies).
+pub fn in_t3_code() -> bool {
+    std::env::var("T3CODE_THREAD_ID").is_ok_and(|s| !s.trim().is_empty())
+        && env_var("NOPE_STOP_BLOCK").ok().as_deref() != Some("1")
+}
+
 pub fn dig_str<'a>(payload: &'a Value, keys: &[&str], depth: usize) -> Option<&'a str> {
     if depth > 3 {
         return None;

@@ -131,9 +131,21 @@ fn single(mut parts: &[String]) -> bool {
             "python" | "python3" if first(args, &["-m"]) => {
                 first(&args[1..], &["pytest", "unittest", "compileall"])
             }
-            "python" | "python3" => args.first().is_some_and(|s| {
-                s.rsplit('/').next().unwrap().starts_with("test_") && s.ends_with(".py")
-            }),
+            "python" | "python3" => {
+                args.first().is_some_and(|s| {
+                    let base = s.rsplit('/').next().unwrap();
+                    base.ends_with(".py")
+                        && (base.starts_with("test_")
+                            || base.ends_with("_test.py")
+                            || base.starts_with("validate_")
+                            || base.starts_with("check_")
+                            || base.ends_with("_check.py")
+                            || args
+                                .iter()
+                                .skip(1)
+                                .any(|a| matches!(a.as_str(), "--selftest" | "--self-test" | "--check")))
+                })
+            }
             "node" | "tsx" => {
                 if head == "node" {
                     while first(
@@ -281,13 +293,13 @@ fn outcome(p: &Value, h: Harness) -> Option<bool> {
         if h == Harness::Claude {
             return Some(true);
         }
+        if h == Harness::Codex {
+            return None;
+        }
         res = &res["output"];
     }
-    if h == Harness::Codex {
-        return None;
-    }
     let text = res.as_str()?;
-    let c = re!(r"^Process exited with code (-?\d+)(?:\r?\n|$)")
+    let c = re!(r"^(?:Chunk ID: [^\r\n]+\r?\n)?(?:Wall time: [^\r\n]+\r?\n)?Process exited with code (-?\d+)(?:\r?\n|$)")
         .captures(text)
         .or_else(|| {
             (h == Harness::Agy)
@@ -377,6 +389,27 @@ fn proof_key(db: &StateDb, p: &Value, root: &Path) -> Option<String> {
     db.get(&k).ok()??;
     Some(format!("{k}.verify"))
 }
+fn check_roots(cmd: &str, p: &Value) -> BTreeSet<PathBuf> {
+    let mut roots = BTreeSet::new();
+    if let Some(root) = gitguard::session_root(p) {
+        roots.insert(root);
+    }
+    if let Some(words) = split_shell(cmd, false) {
+        for word in words {
+            let candidate = if word.starts_with('/') {
+                Some(word.as_str())
+            } else {
+                word.split_once('=').map(|(_, v)| v).filter(|v| v.starts_with('/'))
+            };
+            if let Some(path) = candidate
+                && let Some(root) = gitguard::repo_for_path(Path::new(path))
+            {
+                roots.insert(root);
+            }
+        }
+    }
+    roots
+}
 pub fn post_tool(p: &Value, h: Harness) -> GuardAction {
     let ti = input(p);
     let cmd = ti["command"].as_str().or(ti["cmd"].as_str()).unwrap_or("");
@@ -389,9 +422,10 @@ pub fn post_tool(p: &Value, h: Harness) -> GuardAction {
     {
         return GuardAction::Allow;
     }
-    let Some(root) = gitguard::session_root(p) else {
+    let roots = check_roots(cmd, p);
+    if roots.is_empty() {
         return GuardAction::Allow;
-    };
+    }
     let Some(_lock) = gitguard::state_lock() else {
         ctx::log_decision(
             "verify",
@@ -414,34 +448,61 @@ pub fn post_tool(p: &Value, h: Harness) -> GuardAction {
         );
         return GuardAction::Allow;
     };
-    let Some(k) = proof_key(&db, p, &root) else {
+    let targets: Vec<(PathBuf, String)> = roots
+        .into_iter()
+        .filter_map(|root| proof_key(&db, p, &root).map(|k| (root, k)))
+        .collect();
+    if targets.is_empty() {
         return GuardAction::Allow;
-    };
+    }
     let log = |out, tag| ctx::log_decision("verify", out, tag, Some(p), Some(h.as_str()), None);
     let passed = outcome(p, h);
     if passed == Some(false) {
-        let _ = db.delete(&k);
+        for (_, k) in &targets {
+            let _ = db.delete(k);
+        }
         log("fail", "no-successful-check");
     } else if passed == Some(true) {
-        if let Some(s) = stamp(&gitguard::changes(&db, p), &root) {
-            if db.set(&k, &json!(s).to_string(), DEFAULT_TTL_SECS).is_ok() {
-                super::post::clear_edit_streak(p);
-                log("allow", "successful-check")
-            } else {
-                log("unknown", "proof-write-failed")
+        let changes = gitguard::changes(&db, p);
+        let mut any_ok = false;
+        let mut any_write_err = false;
+        for (root, k) in &targets {
+            if let Some(s) = stamp(&changes, root) {
+                if db.set(k, &json!(s).to_string(), DEFAULT_TTL_SECS).is_ok() {
+                    any_ok = true;
+                } else {
+                    any_write_err = true;
+                }
             }
+        }
+        if any_ok {
+            super::post::clear_edit_streak(p);
+            log("allow", "successful-check")
+        } else if any_write_err {
+            log("unknown", "proof-write-failed")
         } else {
             log("unknown", "no-tree-evidence")
         }
-    } else if let Some(mut meta) = (h == Harness::Agy).then(|| pending(p)).flatten() {
-        let _ = db.delete(&k);
-        if let Some(s) = stamp(&gitguard::changes(&db, p), &root) {
-            meta["stamp"] = json!(s);
-            if db.set(&k, &meta.to_string(), DEFAULT_TTL_SECS).is_ok() {
-                log("allow", "pending-bg-check")
-            } else {
-                log("unknown", "proof-write-failed")
+    } else if let Some(base_meta) = (h == Harness::Agy).then(|| pending(p)).flatten() {
+        let changes = gitguard::changes(&db, p);
+        let mut any_ok = false;
+        let mut any_write_err = false;
+        for (root, k) in &targets {
+            let _ = db.delete(k);
+            if let Some(s) = stamp(&changes, root) {
+                let mut meta = base_meta.clone();
+                meta["stamp"] = json!(s);
+                if db.set(k, &meta.to_string(), DEFAULT_TTL_SECS).is_ok() {
+                    any_ok = true;
+                } else {
+                    any_write_err = true;
+                }
             }
+        }
+        if any_ok {
+            log("allow", "pending-bg-check")
+        } else if any_write_err {
+            log("unknown", "proof-write-failed")
         } else {
             log("unknown", "no-successful-check")
         }
@@ -582,6 +643,8 @@ pub fn check_stop(p: &Value) -> GuardAction {
             verified = false
         }
     }
+    let mut messages = Vec::new();
+    let in_t3 = ctx::in_t3_code();
     if let Some(e) = c.error {
         if let Some(t) = ctx::transcript_path(p) {
             edits = transcript_edits(&t)
@@ -593,13 +656,16 @@ pub fn check_stop(p: &Value) -> GuardAction {
                 ctx::sha256_hex(&json!(c.roots).to_string())
             ))
         {
-            ctx::log_decision("verify", "unknown", "no-baseline", Some(p), None, None);
-            return GuardAction::block(
-                "VERIFICATION UNKNOWN: this repository has no session baseline. Check the changed files and run the relevant test before ending the turn.",
-            );
+            let msg = "VERIFICATION UNKNOWN: this repository has no session baseline. Check the changed files and run the relevant test before ending the turn.";
+            if in_t3 {
+                ctx::log_decision("verify", "nudge", "t3-no-baseline", Some(p), None, None);
+                messages.push(msg.into());
+            } else {
+                ctx::log_decision("verify", "unknown", "no-baseline", Some(p), None, None);
+                return GuardAction::block(msg);
+            }
         }
     }
-    let mut messages = Vec::new();
     if edits >= 3 && !verified {
         let hashes = c
             .files
@@ -614,7 +680,10 @@ pub fn check_stop(p: &Value) -> GuardAction {
             let msg = format!(
                 "VERIFICATION CHECK: {edits} code file(s) changed, no passing check since. Run the smallest check bare, no |, > or ; (piped checks do not count), or say what is verified vs only reasoned; don't claim done from reading code."
             );
-            if (0..2).any(|i| claim(&format!("verify-denies.{session}.{i}"))) {
+            if in_t3 {
+                ctx::log_decision("verify", "nudge", "t3-stop-advisory", Some(p), None, None);
+                messages.push(msg);
+            } else if (0..2).any(|i| claim(&format!("verify-denies.{session}.{i}"))) {
                 ctx::log_decision(
                     "verify",
                     "deny",
@@ -624,8 +693,7 @@ pub fn check_stop(p: &Value) -> GuardAction {
                     None,
                 );
                 return GuardAction::block(msg);
-            }
-            if claim(&format!("verify-cap.{session}")) {
+            } else if claim(&format!("verify-cap.{session}")) {
                 ctx::log_decision("verify", "unknown", "deny-cap-reached", Some(p), None, None);
                 messages.push(msg)
             }

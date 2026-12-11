@@ -136,9 +136,7 @@ fn pre_claude(p: &Value) -> Result<GuardAction, String> {
             subagent::check_worktree_pre(p)
         }
         "Workflow" => subagent::check_tier(p),
-        "mcp__t3-code__delegate_task" | "mcp__t3-code__tool_call" => {
-            quota::delegate_hook(p, Harness::Claude)
-        }
+        name if quota::is_t3_delegate_tool(name) => quota::delegate_hook(p, Harness::Claude),
         _ => GuardAction::Allow,
     })
 }

@@ -400,13 +400,16 @@ case!(trace_cache_precedence_and_expiry, |root| {
     assert_eq!(delegate_hook(&oc, Harness::Claude), GuardAction::Allow)
 });
 case!(delegate_routing_and_wrapped_arguments, |_root| {
-    let mut p = delegate("", "gpt-6.2-astra");
+    let mut p = delegate("", "gpt-6.3-astra");
     assert!(deny(delegate_hook(&p, Harness::Agy)).contains("never route GPT"));
     assert_eq!(delegate_hook(&p, Harness::Codex), GuardAction::Allow);
     p["tool_input"]["target"]["options"] = json!({});
     let args = p["tool_input"].to_string();
     let outer = json!({"toolCall":{"name":"mcp_t3-code_tool_call","args":{"name":"\"delegate_task\"","arguments":args}}});
     assert!(deny(delegate_hook(&outer, Harness::Codex)).contains("reasoningEffort"));
+    p["tool_input"]["target"]["options"] = json!({"reasoningEffort":"low"});
+    assert!(deny(delegate_hook(&p, Harness::Codex)).contains("reasoningEffort"));
+    p["tool_input"]["target"]["options"] = json!({});
     p["tool_input"]["task"] = json!("nope-ok");
     assert_eq!(delegate_hook(&p, Harness::Agy), GuardAction::Allow);
     assert_eq!(logs().last().unwrap()["quota"]["override"], true);

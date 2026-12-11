@@ -179,6 +179,15 @@ fn allowed(root: &Path) -> bool {
             .ok()
             .is_some_and(|p| p.to_string_lossy().starts_with('.'))
 }
+pub(super) fn repo_for_path(path: &Path) -> Option<PathBuf> {
+    let mut p = path.to_path_buf();
+    while !p.is_dir() {
+        if !p.pop() {
+            return None;
+        }
+    }
+    repo(&p).filter(|r| allowed(r))
+}
 pub(super) fn session_root(payload: &Value) -> Option<PathBuf> {
     let ti = input(payload);
     let mut p = ["workdir", "cwd", "file_path", "filePath", "path"]
@@ -202,12 +211,7 @@ pub(super) fn session_root(payload: &Value) -> Option<PathBuf> {
         );
         p = p.join(ctx::expand_tilde(&expanded));
     }
-    while !p.is_dir() {
-        if !p.pop() {
-            return None;
-        }
-    }
-    repo(&p).filter(|r| allowed(r))
+    repo_for_path(&p)
 }
 
 // Coordinate baseline creation and proof read/modify/write across hook processes.

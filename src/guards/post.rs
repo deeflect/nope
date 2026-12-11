@@ -31,8 +31,8 @@ fn response_bytes(p: &Value) -> usize {
     0
 }
 
-fn is_large_output_tool(name: &str) -> bool {
-    matches!(
+fn is_large_output_tool(p: &Value, name: &str) -> bool {
+    if matches!(
         name,
         "Bash"
             | "Shell"
@@ -42,7 +42,16 @@ fn is_large_output_tool(name: &str) -> bool {
             | "preview_snapshot"
             | "mcp__t3-code__preview_snapshot"
             | "mcp_t3-code_preview_snapshot"
-    )
+    ) {
+        return true;
+    }
+    if name == "call_mcp_tool" {
+        let ti = input(p);
+        let tool = ti["ToolName"].as_str().unwrap_or("");
+        return tool == "preview_snapshot"
+            || (tool == "tool_call" && ti["Arguments"]["name"].as_str() == Some("preview_snapshot"));
+    }
+    false
 }
 
 fn is_edit_tool(name: &str) -> bool {
@@ -131,7 +140,7 @@ pub fn check(p: &Value, h: Harness, explicit_failure: bool) -> GuardAction {
 
     // 1. Large shell/snapshot output nudge
     let limit = output_limit();
-    if is_large_output_tool(name) && limit > 0 {
+    if is_large_output_tool(p, name) && limit > 0 {
         let bytes = response_bytes(p);
         if bytes > limit {
             ctx::log_decision(

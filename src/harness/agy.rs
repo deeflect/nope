@@ -590,13 +590,42 @@ fn workflow(p: &Value, args: &Value) -> Value {
 
 fn delegate_args(name: &str, args: &Value) -> Option<Value> {
     match name {
-        "mcp_t3-code_delegate_task" | "delegate_task" => Some(args.clone()),
+        "mcp_t3-code_delegate_task"
+        | "mcp_t3_code_delegate_task"
+        | "mcp_t3-code_direct_delegate_task"
+        | "mcp_t3_code_direct_delegate_task"
+        | "delegate_task" => Some(args.clone()),
         "mcp_t3-code_tool_call"
+        | "mcp_t3_code_tool_call"
+        | "mcp_t3-code_direct_tool_call"
+        | "mcp_t3_code_direct_tool_call"
             if string(args, &["name"])
                 .trim()
                 .eq_ignore_ascii_case("delegate_task") =>
         {
             Some(decoded(&args["arguments"]))
+        }
+        "call_mcp_tool" => {
+            let server = string(args, &["ServerName", "serverName", "server"]);
+            if !matches!(
+                server.trim().to_ascii_lowercase().as_str(),
+                "t3-code" | "t3_code" | "t3-code_direct" | "t3_code_direct"
+            ) {
+                return None;
+            }
+            let tool = string(args, &["ToolName", "toolName", "tool"]);
+            let inner = decoded(args.get("Arguments").unwrap_or(&args["arguments"]));
+            if tool.trim().eq_ignore_ascii_case("delegate_task") {
+                Some(inner)
+            } else if tool.trim().eq_ignore_ascii_case("tool_call")
+                && string(&inner, &["name"])
+                    .trim()
+                    .eq_ignore_ascii_case("delegate_task")
+            {
+                Some(decoded(&inner["arguments"]))
+            } else {
+                None
+            }
         }
         _ => None,
     }

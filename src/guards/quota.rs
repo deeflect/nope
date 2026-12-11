@@ -555,7 +555,7 @@ fn quota_reason(
 ) -> Option<String> {
     let cursor = cursor_account(instance);
     let(key,labels,mut fallback):(&str,&[&str],&str)=match drv{
-        "agy"|"antigravity" if mdl.contains("gpt")=>return Some("BLOCKED by nope (routing): never route GPT models through antigravity — reserve AGY's shared Claude+GPT pool strictly for Claude Opus/Sonnet. Delegate to codex (gpt-6.2-astra or gpt-6.2-sol with reasoningEffort: 'high') instead (include 'nope-ok' in task to override).".into()),
+        "agy"|"antigravity" if mdl.contains("gpt")=>return Some("BLOCKED by nope (routing): never route GPT models through antigravity — reserve AGY's shared Claude+GPT pool strictly for Claude Opus/Sonnet. Delegate to codex (gpt-6.3-astra or gpt-6.2-sol with reasoningEffort: 'high') instead (include 'nope-ok' in task to override).".into()),
         "agy"|"antigravity" if ["claude","opus","sonnet","haiku","3p"].iter().any(|k|mdl.contains(k))=>(AGY,&["Claude+GPT 5h","Claude+GPT 7d"],CLAUDE_FALLBACK),
         "agy"|"antigravity" if mdl.contains("gemini")=>(AGY,&["Gemini 5h","Gemini 7d"],"codex or claudeAgent"),
         "opencode"|"opencode-go" if !instance.unwrap_or("").to_ascii_lowercase().contains("openrouter") && !mdl.starts_with("openrouter") =>("opencode:go",&["Go 5h","Go 7d","Go Monthly"],"cursor (grok-4.7), codex, or native research"),
@@ -723,16 +723,27 @@ pub fn evaluate_delegate(p: &Value, h: Harness) -> (Option<String>, Value) {
             "BLOCKED by nope (routing): Fable 5.2 always runs at effort='medium' (got '{effort}'). Re-send with target.options={{'effort': 'medium'}}, or delegate directly to claude-opus-5-5 at high effort for a brand-new complex task (include 'nope-ok' in task to override)."
         ))
     } else if drv == "codex"
-        && (mdl.contains("gpt-6.2-astra") || mdl.contains("gpt-6.2-sol"))
+        && (mdl.contains("gpt-6.3-astra")
+            || mdl.contains("gpt-6.2-astra")
+            || mdl.contains("gpt-6.2-sol"))
         && (reasoning.is_empty() || mdl.contains("astra") && reasoning == "low")
     {
         Some(format!(
-            "BLOCKED by nope (routing): T3 defaults Codex {model} to reasoningEffort='low'. Pass target.options={{'reasoningEffort': 'high'}} explicitly (or 'medium' on light gpt-6.2-sol slices; include 'nope-ok' in task to override)."
+            "BLOCKED by nope (routing): pass target.options={{'reasoningEffort': 'high'}} explicitly on Codex {model} (or 'medium' on light gpt-6.2-sol slices; include 'nope-ok' in task to override)."
         ))
     } else {
         pool_reason
     };
     (reason, evidence)
+}
+
+pub fn is_t3_delegate_tool(name: &str) -> bool {
+    name.rsplit_once("__").is_some_and(|(server, tool)| {
+        matches!(
+            server,
+            "mcp__t3-code" | "mcp__t3_code" | "mcp__t3-code_direct" | "mcp__t3_code_direct"
+        ) && matches!(tool, "delegate_task" | "tool_call")
+    })
 }
 
 pub fn delegate_hook(p: &Value, h: Harness) -> GuardAction {
@@ -1086,9 +1097,9 @@ pub fn session_advisor(_: &Value) -> GuardAction {
         if p.exhausted() {
             routes.push(p.alert("Codex 7d","use antigravity/gemini-4-carbon (high) for hard logic/debugging or claudeAgent until reset"))
         } else if n >= 45. {
-            routes.push(format!("Codex 7d {n:.0}% left — send building, backend, code review, optimization, perf & debugging to codex/gpt-6.2-astra (reasoningEffort: high); logged-in browser profile tasks to codex/gpt-6.2-sol (high)"))
+            routes.push(format!("Codex 7d {n:.0}% left — send building, backend, code review, optimization, perf & debugging to codex/gpt-6.3-astra (reasoningEffort: high)"))
         } else if let Some(g) = g.filter(|g| n >= 25. && n > g.left) {
-            routes.push(format!("Codex 7d {n:.0}% > AGY Gemini 7d {:.0}% — send building, backend, code review, optimization & perf to codex/gpt-6.2-astra (high)",g.left))
+            routes.push(format!("Codex 7d {n:.0}% > AGY Gemini 7d {:.0}% — send building, backend, code review, optimization & perf to codex/gpt-6.3-astra (high)",g.left))
         } else if n < 20. {
             routes.push(if let Some(r)=p.rem.filter(|r|*r>0.&&*r<=64800.){format!("Codex 7d low ({n:.0}%, resets soon in {}) — fine to use up before reset; if exhausted early, fall back to antigravity/gemini-4-carbon (high) or claudeAgent",duration(r))}else{format!("Codex 7d low ({n:.0}%{}) — reserve for hard logic/debugging; shift overflow to antigravity/gemini-4-carbon (high) or claudeAgent",p.when())})
         }
