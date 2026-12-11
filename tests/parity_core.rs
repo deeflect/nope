@@ -1,0 +1,721 @@
+use nope::{
+    core::{
+        ctx,
+        event::{GuardAction, Harness},
+        state::DEFAULT_TTL_SECS,
+    },
+    guards::{bigread, gitguard, verify},
+};
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+use tempfile::TempDir;
+
+fn isolated(name: &str) -> bool {
+    if env::var("CORE_TEST").as_deref() == Ok(name) {
+        return true;
+    }
+    let tmp = TempDir::new().unwrap();
+    let mut cmd = Command::new(env::current_exe().unwrap());
+    for (k, _) in env::vars_os() {
+        if k.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(k);
+        }
+    }
+    let r = cmd
+        .args(["--exact", name, "--nocapture"])
+        .env("CORE_TEST", name)
+        .env("NOPE_STATE_DIR", tmp.path().join("state"))
+        .env("NOPE_HEADLESS", "1")
+        .env("NOPE_READ_LIMIT", "100000")
+        .env("HOME", tmp.path().join("home"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("CODEX_SESSION_ID")
+        .env_remove("CODEX_THREAD_ID")
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    false
+}
+fn git(root: &Path, args: &[&str]) -> Vec<u8> {
+    let r = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    r.stdout
+}
+fn repo(dir: &Path, name: &str) -> PathBuf {
+    let root = dir.join(name);
+    fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "user.name", "Fixture"]);
+    git(&root, &["config", "user.email", "fixture@example.test"]);
+    edits(&root, "base");
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "base"]);
+    root.canonicalize().unwrap()
+}
+fn edits(root: &Path, value: &str) {
+    for f in ["a.rs", "b.py", "c.ts"] {
+        fs::write(root.join(f), value).unwrap()
+    }
+}
+fn check(p: &Value, cmd: &str, r: Value, h: Harness) {
+    let mut p = p.clone();
+    p["tool_name"] = json!(if h == Harness::Agy {
+        "run_command"
+    } else {
+        "Bash"
+    });
+    p["tool_input"] = json!({"command":cmd});
+    p["result"] = r;
+    verify::post_tool(&p, h);
+}
+fn blocked(p: &Value) -> bool {
+    verify::check_stop(p).is_block()
+}
+fn context(p: &Value) -> String {
+    match verify::check_stop(p) {
+        GuardAction::Context(s) => s,
+        GuardAction::Allow => String::new(),
+        other => panic!("{other:?}"),
+    }
+}
+#[test]
+fn bigread_thresholds() {
+    if !isolated("bigread_thresholds") {
+        return;
+    }
+    let d = TempDir::new().unwrap();
+    let p = d.path().join("file");
+    fs::write(&p, vec![b'a'; 100001]).unwrap();
+    for limit in [json!(null), json!(0), json!(501), json!("bad")] {
+        assert!(
+            bigread::check(&json!({"toolInput":{"path":p,"limit":limit,"offset":100}})).is_block()
+        )
+    }
+    assert!(
+        bigread::check(&json!({"tool_input":{"path":p,"StartLine":1,"EndLine":600}})).is_block()
+    );
+    for opts in [
+        json!({"limit":500}),
+        json!({"limit":"1"}),
+        json!({"StartLine":1,"EndLine":200}),
+        json!({"pages":"1-3"}),
+    ] {
+        let mut opts = opts;
+        opts["filePath"] = json!(p);
+        assert!(!bigread::check(&json!({"tool_input":opts})).is_block())
+    }
+    let media = p.with_extension("PNG");
+    fs::rename(&p, &media).unwrap();
+    assert!(!bigread::check(&json!({"tool_input":{"file_path":media}})).is_block());
+    fs::write(&p, vec![0; 100000]).unwrap();
+    assert!(!bigread::check(&json!({"tool_input":{"file_path":p}})).is_block())
+}
+#[test]
+fn check_command_allowlist() {
+    for cmd in [
+        "just check",
+        "node --experimental-strip-types scripts/check-prompt-board-revisions.ts",
+        "./node_modules/.bin/tsx scripts/check-worker-assets.ts",
+        "node --conditions=browser scripts/changes_status_check.mjs",
+        "node --import ./scripts/ts-resolve.mjs --experimental-strip-types --no-warnings scripts/terminal_find_refresh_check.mjs",
+        "node scripts/check-workflow-mcp.cjs",
+        "pnpm run check:worker-assets",
+        "vp test run apps/server/src/foo.test.ts",
+        "vp run check:changed",
+        "vp run typecheck",
+        "vp run i18n:check",
+        "pnpm --filter @t3tools/web typecheck",
+        "pnpm typecheck && pnpm test",
+        "cd apps/web && vp run typecheck && vp test run foo.test.ts",
+        "npx vitest run",
+        "uv run python -m pytest",
+        "oxlint apps/web/src",
+        "cap 40 -- npm run check",
+        "cap -- pytest",
+        "timeout 120 pytest",
+        "timeout -k 5 120 pytest",
+        "timeout --foreground 2m python3 -m unittest",
+        "cd apps/web && cap 30 -- vp run typecheck",
+        "python3 -m pytest 2>&1",
+        "cd /x && make test 2>&1",
+        "cargo clippy",
+        "cmake --build .",
+        "mvn verify",
+        "gradle lint",
+        "xcodebuild test",
+        "git add -A && cargo test",
+        "pnpm install && pnpm test",
+        "cargo nextest run",
+        "biome check .",
+    ] {
+        assert!(verify::check_command(cmd), "{cmd}")
+    }
+    for cmd in [
+        "just check-all",
+        "just check deploy",
+        "node scripts/app.mjs",
+        "node -e 'console.log(0)'",
+        "node --import ./scripts/other.mjs scripts/check-worker-assets.ts",
+        "tsx scripts/check-worker-assets.ts | tee output",
+        "pnpm run deploy:check",
+        "echo node scripts/check-worker-assets.ts",
+        "vp run dev",
+        "vp install",
+        "pytest && echo ok",
+        "cap 40 -- echo ok",
+        "cap x -- pytest",
+        "cap 40 pytest",
+        "timeout pytest",
+        "timeout 120 npm install",
+        "cap 40 -- pytest | tail",
+        "echo pytest",
+        "pytest | tee out",
+        "pytest 2>&1 | tail -20",
+        "pytest > out 2>&1",
+        "pytest 2>&1; true",
+        "pytest 2>&1 2>&1",
+        "pytest &",
+        "make clean",
+        "make deploy",
+        "gradle clean",
+        "mvn clean",
+        "ruff format .",
+        "npm install test",
+        "pytest --help",
+    ] {
+        assert!(!verify::check_command(cmd), "{cmd}")
+    }
+}
+#[test]
+fn baselines_preserve_index_and_store_only_hashes() {
+    if !isolated("baselines_preserve_index_and_store_only_hashes") {
+        return;
+    }
+    let d = TempDir::new().unwrap();
+    let r = repo(d.path(), "project");
+    let p = json!({"session_id":"fixture","cwd":r});
+    fs::write(r.join(".gitignore"), ".env\n").unwrap();
+    fs::write(r.join(".env"), "do not persist").unwrap();
+    fs::write(r.join(".npmrc"), "do not copy me").unwrap();
+    fs::write(r.join("a.rs"), "dirty").unwrap();
+    git(&r, &["add", "a.rs"]);
+    let index = git(&r, &["ls-files", "-s"]);
+    gitguard::baseline(&p);
+    assert_eq!(git(&r, &["ls-files", "-s"]), index);
+    let conn = rusqlite::Connection::open(ctx::state_dir().join("nope.db")).unwrap();
+    let (raw, ttl): (String, i64) = conn
+        .query_row(
+            "SELECT value, expires_at-updated_at FROM kv WHERE key LIKE 'baseline.%'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(ttl, DEFAULT_TTL_SECS);
+    assert!(raw.contains(".npmrc"));
+    for s in [".env", "do not persist", "do not copy me"] {
+        assert!(!raw.contains(s))
+    }
+    edits(&r, "changed");
+    gitguard::baseline(&p);
+    assert!(blocked(&p));
+    check(
+        &p,
+        "python3 -m unittest",
+        json!({"exit_code":0}),
+        Harness::Codex,
+    );
+    git(&r, &["add", "."]);
+    git(&r, &["commit", "-qm", "changes"]);
+    fs::write(r.join("render.glb"), "model").unwrap();
+    assert!(!blocked(&p));
+    edits(&r, "later");
+    assert!(blocked(&p));
+    assert!(
+        fs::read_to_string(ctx::state_dir().join("decisions.jsonl"))
+            .unwrap()
+            .contains("successful-check")
+    );
+}
+#[test]
+fn caps_brief_and_doc_sizes() {
+    if !isolated("caps_brief_and_doc_sizes") {
+        return;
+    }
+    let d = TempDir::new().unwrap();
+    let r = repo(d.path(), "repo");
+    let p = json!({"session_id":"cap-test","cwd":r});
+    let handoff = r.join("HANDOFF.md");
+    let ledger = r.join("LEDGER.md");
+    fs::write(&ledger, vec![0; 102401]).unwrap();
+    gitguard::baseline(&p);
+    assert!(context(&p).is_empty());
+    fs::write(&handoff, vec![0; 6144]).unwrap();
+    fs::write(&ledger, vec![0; 102400]).unwrap();
+    assert!(context(&p).is_empty());
+    fs::write(&handoff, vec![0; 6145]).unwrap();
+    fs::write(&ledger, vec![1; 102401]).unwrap();
+    let s = context(&p);
+    assert!(s.contains("6145 bytes (limit 6144)"));
+    assert!(s.contains("102401 bytes (limit 102400)"));
+    fs::remove_file(&ledger).unwrap();
+    fs::write(&handoff, "Stale state\n").unwrap();
+    for i in 0..4 {
+        edits(&r, &i.to_string());
+        match i {
+            0 | 1 => assert!(blocked(&p)),
+            2 => {
+                let s = context(&p);
+                assert!(s.contains("SESSION STATE"));
+                assert!(s.contains("VERIFICATION CHECK"))
+            }
+            _ => assert_eq!(context(&p), ""),
+        }
+    }
+    let log = fs::read_to_string(ctx::state_dir().join("decisions.jsonl")).unwrap();
+    assert_eq!(log.matches("deny-cap-reached").count(), 1);
+}
+#[test]
+fn verified_results_are_tied_to_repo_and_tree() {
+    if !isolated("verified_results_are_tied_to_repo_and_tree") {
+        return;
+    }
+    let d = TempDir::new().unwrap();
+    let a = repo(d.path(), "a");
+    let b = repo(d.path(), "b");
+    let stop = json!({"session_id":"multi","cwd":d.path()});
+    let pa = json!({"session_id":"multi","cwd":a});
+    let pb = json!({"session_id":"multi","cwd":b});
+    gitguard::baseline(&pa);
+    gitguard::baseline(&pb);
+    edits(&b, "changed");
+    check(&pa, "pytest", json!({"exit_code":0}), Harness::Codex);
+    assert!(blocked(&stop));
+    assert!(!blocked(&stop));
+    let mut p = stop.clone();
+    p["tool_input"] = json!({"command":format!("cd '{}' && pytest",b.display())});
+    p["tool_name"] = json!("Bash");
+    p["result"] = json!({"stdout":"good","interrupted":false});
+    verify::post_tool(&p, Harness::Claude);
+    git(&b, &["add", "."]);
+    git(&b, &["commit", "-qm", "mine"]);
+    assert!(!blocked(&stop));
+    edits(&b, "newer");
+    assert!(blocked(&stop));
+    let missing = json!({"session_id":"new","cwd":a});
+    assert!(blocked(&missing));
+    assert!(!blocked(&missing));
+}
+#[test]
+fn removed_worktree_generated_and_upstream_edits() {
+    if !isolated("removed_worktree_generated_and_upstream_edits") {
+        return;
+    }
+    let d = TempDir::new().unwrap();
+    let r = repo(d.path(), "repo");
+    let w = d.path().join("secondary");
+    git(
+        &r,
+        &["worktree", "add", "-q", "--detach", w.to_str().unwrap()],
+    );
+    fs::write(r.join("a.rs"), "pre-session dirty").unwrap();
+    let p = json!({"session_id":"worktrees","cwd":r});
+    gitguard::baseline(&p);
+    gitguard::baseline(&json!({"session_id":"worktrees","cwd":w}));
+    git(&r, &["worktree", "remove", w.to_str().unwrap()]);
+    fs::write(&w, "removed").unwrap();
+    for f in ["up.py", "stream.rs", "up.css"] {
+        fs::write(r.join(f), "upstream").unwrap()
+    }
+    git(&r, &["add", "."]);
+    assert!(
+        Command::new("git")
+            .current_dir(&r)
+            .args(["commit", "-qm", "upstream"])
+            .env("GIT_COMMITTER_EMAIL", "bot@example.test")
+            .status()
+            .unwrap()
+            .success()
+    );
+    for f in [
+        "node_modules/pkg/index.js",
+        "dist/app.js",
+        "apps/web/.next/x.js",
+        "target/a.rs",
+        ".claude/worktrees/w/f.py",
+        ".worktrees/w/f.py",
+    ] {
+        let f = r.join(f);
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        fs::write(f, "generated").unwrap();
+    }
+    assert_eq!(verify::check_stop(&p), GuardAction::Allow);
+    edits(&r, "own");
+    assert!(blocked(&p));
+}
+#[test]
+fn result_proof_requires_completed_exit() {
+    if !isolated("result_proof_requires_completed_exit") {
+        return;
+    }
+    let d = TempDir::new().unwrap();
+    let r = repo(d.path(), "repo");
+    for (i, (h, result, pass)) in [
+        (
+            Harness::Claude,
+            json!({"stdout":"ok","stderr":"","interrupted":false}),
+            true,
+        ),
+        (
+            Harness::Claude,
+            json!({"exit_code":0,"interrupted":true}),
+            false,
+        ),
+        (Harness::Codex, json!({"exit_code":0}), true),
+        (
+            Harness::Codex,
+            json!({"output":"Process exited with code 0\n"}),
+            false,
+        ),
+        (Harness::Codex, json!("Process exited with code 0\n"), false),
+        (
+            Harness::Codex,
+            json!({"exit_code":1,"output":"Process exited with code 0\n"}),
+            false,
+        ),
+        (
+            Harness::Codex,
+            json!({"exit_code":0,"session_id":42}),
+            false,
+        ),
+        (Harness::Codex, json!({"exit_code":0,"running":true}), false),
+        (Harness::Codex, json!({"exitCode":false}), false),
+        (
+            Harness::Agy,
+            json!("...\nCommand exited with code 0.\n"),
+            true,
+        ),
+        (
+            Harness::Agy,
+            json!("...\nCommand exited with code 1.\n"),
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let p = json!({"session_id":format!("outcome-{i}"),"cwd":r});
+        gitguard::baseline(&p);
+        edits(&r, &format!("value-{i}"));
+        check(&p, "pytest", result, h);
+        assert_eq!(blocked(&p), !pass, "case {i}");
+    }
+}
+#[test]
+fn agy_background_checks() {
+    if !isolated("agy_background_checks") {
+        return;
+    }
+    let d = TempDir::new().unwrap();
+    let r = repo(d.path(), "repo");
+    let p = json!({"conversationId":"conv","cwd":r});
+    gitguard::baseline(&p);
+    let sys = d.path().join(".system_generated");
+    for name in ["tasks", "logs", "steps/1"] {
+        fs::create_dir_all(sys.join(name)).unwrap()
+    }
+    for (i, status) in [None, Some(0), Some(1), Some(0)].into_iter().enumerate() {
+        edits(&r, &format!("edit {i}"));
+        let id = format!("conv/task-{i}");
+        check(
+            &p,
+            "vp run check:changed",
+            json!(format!(
+                "Tool is running as a background task with task id: {id}\nTask logs are available at: file://{}/tasks/task.log",
+                sys.display()
+            )),
+            Harness::Agy,
+        );
+        if let Some(code) = status {
+            let report = if i == 3 {
+                fs::write(
+                    sys.join("steps/1/output.txt"),
+                    "Command exited with code 0.\n",
+                )
+                .unwrap();
+                format!("file://{}/steps/1/output.txt", sys.display())
+            } else {
+                format!("Command exited with code {code}.")
+            };
+            fs::write(sys.join("logs/transcript.jsonl"),json!({"type":"SYSTEM_MESSAGE","content":format!("Task id \"{id}\" finished with result:\n{report}\n")}).to_string()).unwrap();
+        }
+        assert_eq!(blocked(&p), status != Some(0), "case {i}");
+    }
+}
+#[test]
+fn transcript_fallback_and_stop_recursion() {
+    if !isolated("transcript_fallback_and_stop_recursion") {
+        return;
+    }
+    let d = TempDir::new().unwrap();
+    let t = d.path().join("session.jsonl");
+    let lines = [
+        json!({"tool_calls":[{"name":"edit_file","args":{"Path":"a.py"}}]}),
+        json!({"message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"b.rs"}}]}}),
+        json!({"payload":{"type":"function_call","name":"apply_patch","arguments":"{\"path\":\"c.ts\"}"}}),
+    ];
+    fs::write(&t, lines.map(|v| v.to_string()).join("\n")).unwrap();
+    let mut p =
+        json!({"session_id":"no-repo","cwd":d.path(),"transcript_path":t,"stopHookActive":true});
+    assert!(!blocked(&p));
+    p["stopHookActive"] = json!(false);
+    assert!(blocked(&p));
+    assert!(!blocked(&p))
+}
+#[test]
+fn explicit_runner() {
+    if !isolated("explicit_runner") {
+        return;
+    }
+    let d = TempDir::new().unwrap();
+    let r = repo(d.path(), "repo");
+    env::set_current_dir(&r).unwrap();
+    // This test runs alone in its own process.
+    unsafe { env::set_var("CODEX_THREAD_ID", "runner") }
+    let p = json!({"cwd":r,"session_id":"runner"});
+    gitguard::baseline(&p);
+    edits(&r, "changed");
+    fs::write(r.join("test_runner.py"),"import pathlib, sys\nif sys.argv[1]=='mutate': pathlib.Path('a.rs').write_text('again')\nsys.exit(sys.argv[1]=='fail')\n").unwrap();
+    let run =
+        |mode: &str| verify::run_check(&["python3".into(), "test_runner.py".into(), mode.into()]);
+    assert_eq!(run("mutate"), 0);
+    assert!(blocked(&p));
+    assert_eq!(run("pass"), 0);
+    assert!(!blocked(&p));
+    edits(&r, "new");
+    assert_eq!(run("fail"), 1);
+    assert!(blocked(&p));
+    assert_eq!(verify::run_check(&["echo".into(), "pytest".into()]), 2)
+}
+
+#[test]
+fn auto_init_and_nested_repo_boundaries() {
+    if !isolated("auto_init_and_nested_repo_boundaries") {
+        return;
+    }
+    let parent = if cfg!(target_os = "macos") {
+        "/private/var/tmp"
+    } else {
+        "/dev/shm"
+    };
+    let d = tempfile::tempdir_in(parent).unwrap();
+    let project = d.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let config = d.path().join("gitconfig");
+    fs::write(
+        &config,
+        "[user]\n name = Test\n email = test@example.test\n",
+    )
+    .unwrap();
+    // This fixture has its own process and temporary Git identity.
+    unsafe {
+        env::set_var("GIT_CONFIG_GLOBAL", &config);
+    }
+    fs::write(project.join(".env"), "never staged").unwrap();
+    fs::write(project.join("small.py"), "pass\n").unwrap();
+    fs::File::create(project.join("large.dat"))
+        .unwrap()
+        .set_len(21 * 1024 * 1024)
+        .unwrap();
+    let mut p = json!({"cwd":project,"session_id":"init","tool_input":{"file_path":".gitignore"}});
+    assert_eq!(gitguard::check(&p), GuardAction::Allow);
+    assert!(!project.join(".git").exists());
+    p["tool_input"]["file_path"] = json!("small.py");
+    assert!(
+        matches!(gitguard::check(&p),GuardAction::Context(msg) if msg.contains("committed a baseline"))
+    );
+    assert_eq!(git(&project, &["ls-files"]), b".gitignore\nsmall.py\n");
+    assert!(
+        fs::read_to_string(project.join(".gitignore"))
+            .unwrap()
+            .contains("large.dat")
+    );
+    let conn = rusqlite::Connection::open(ctx::state_dir().join("nope.db")).unwrap();
+    let ttl: i64 = conn
+        .query_row(
+            "SELECT expires_at-updated_at FROM kv WHERE key LIKE 'gitinit.%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ttl, DEFAULT_TTL_SECS);
+    let container = d.path().join("container");
+    fs::create_dir(&container).unwrap();
+    git(&container, &["init", "-q", "subproject"]);
+    p["cwd"] = json!(container);
+    assert!(
+        matches!(gitguard::check(&p),GuardAction::Context(msg) if msg.contains("contains other git repos"))
+    );
+    assert!(!container.join(".git").exists());
+}
+
+#[test]
+fn concurrent_baselines_keep_the_first_snapshot() {
+    if !isolated("concurrent_baselines_keep_the_first_snapshot") {
+        return;
+    }
+    let d = TempDir::new().unwrap();
+    let r = repo(d.path(), "repo");
+    let p = json!({"session_id":"concurrent","cwd":r});
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| gitguard::baseline(&p));
+        }
+    });
+    edits(&r, "changed");
+    gitguard::baseline(&p);
+    assert!(blocked(&p));
+    let log = fs::read_to_string(ctx::state_dir().join("decisions.jsonl")).unwrap();
+    assert_eq!(log.matches("baseline-captured").count(), 1);
+}
+
+#[test]
+fn git_status_preserves_non_utf8_paths() {
+    use std::os::unix::ffi::OsStrExt;
+    if !isolated("git_status_preserves_non_utf8_paths") {
+        return;
+    }
+    let d = TempDir::new().unwrap();
+    let r = repo(d.path(), "repo");
+    let p = json!({"session_id":"path-bytes","cwd":r});
+    gitguard::baseline(&p);
+    // The index supports arbitrary path bytes even on filesystems that reject them.
+    let blob = String::from_utf8(git(&r, &["rev-parse", "HEAD:b.py"])).unwrap();
+    let path = std::ffi::OsStr::from_bytes(b"\xff.py");
+    assert!(
+        Command::new("git")
+            .current_dir(&r)
+            .args([
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "100644",
+                blob.trim()
+            ])
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(r.join("b.py"), "changed").unwrap();
+    fs::write(r.join("c.ts"), "changed").unwrap();
+    assert!(blocked(&p));
+    git(&r, &["add", "b.py", "c.ts"]);
+    git(&r, &["commit", "-qm", "change"]);
+    check(&p, "pytest", json!({"exit_code":0}), Harness::Codex);
+    assert!(
+        fs::read_to_string(ctx::state_dir().join("decisions.jsonl"))
+            .unwrap()
+            .contains("successful-check")
+    );
+}
+
+#[test]
+fn corrupt_state_db_blocks_stop_once() {
+    if !isolated("corrupt_state_db_blocks_stop_once") {
+        return;
+    }
+    let d = TempDir::new().unwrap();
+    fs::write(ctx::state_dir().join("nope.db"), b"not-a-sqlite-db").unwrap();
+    let mut p = json!({"session_id":"corrupt-db","cwd":d.path()});
+    assert!(blocked(&p));
+    assert!(
+        fs::read_to_string(ctx::state_dir().join("decisions.jsonl"))
+            .unwrap()
+            .contains("state-db")
+    );
+    p["stop_hook_active"] = json!(true);
+    assert!(!blocked(&p));
+}
+
+#[test]
+fn post_large_output_and_doom_loop_nudges() {
+    if !isolated("post_large_output_and_doom_loop_nudges") {
+        return;
+    }
+    use nope::guards::post;
+    // 1. Large shell output nudge
+    let big = json!({
+        "session_id": "loop-1",
+        "tool_name": "Bash",
+        "tool_input": {"command": "cat big.log"},
+        "tool_response": "x".repeat(120_000)
+    });
+    match post::check(&big, Harness::Claude, false) {
+        GuardAction::Context(s) => assert!(s.contains("Large Bash output")),
+        other => panic!("expected large output nudge, got {other:?}"),
+    }
+    // 2. Fail-streak circuit breaker on 3rd consecutive failure
+    let fail = json!({
+        "session_id": "loop-1",
+        "tool_name": "Bash",
+        "tool_input": {"command": "cargo test broken"},
+        "tool_response": {"exit_code": 1}
+    });
+    assert_eq!(
+        post::check(&fail, Harness::Claude, true),
+        GuardAction::Allow
+    );
+    assert_eq!(
+        post::check(&fail, Harness::Claude, true),
+        GuardAction::Allow
+    );
+    match post::check(&fail, Harness::Claude, true) {
+        GuardAction::Context(s) => assert!(s.contains("failed 3× in a row")),
+        other => panic!("expected fail-streak nudge, got {other:?}"),
+    }
+    // Success clears the fail streak
+    let pass = json!({
+        "session_id": "loop-1",
+        "tool_name": "Bash",
+        "tool_input": {"command": "cargo test broken"},
+        "tool_response": {"exit_code": 0}
+    });
+    assert_eq!(
+        post::check(&pass, Harness::Claude, false),
+        GuardAction::Allow
+    );
+    assert_eq!(
+        post::check(&fail, Harness::Claude, true),
+        GuardAction::Allow
+    );
+
+    // 3. Same-file edit streak nudges on 6th consecutive edit and resets on clear_edit_streak
+    let edit = json!({
+        "session_id": "loop-2",
+        "tool_name": "Edit",
+        "tool_input": {"file_path": "/tmp/foo.rs"}
+    });
+    for _ in 0..5 {
+        assert_eq!(
+            post::check(&edit, Harness::Claude, false),
+            GuardAction::Allow
+        );
+    }
+    match post::check(&edit, Harness::Claude, false) {
+        GuardAction::Context(s) => assert!(s.contains("edited foo.rs 6× in a row")),
+        other => panic!("expected edit-streak nudge, got {other:?}"),
+    }
+    post::clear_edit_streak(&edit);
+    assert_eq!(
+        post::check(&edit, Harness::Claude, false),
+        GuardAction::Allow
+    );
+}

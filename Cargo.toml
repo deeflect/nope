@@ -1,0 +1,36 @@
+[package]
+name = "nope"
+version = "0.1.0"
+edition = "2024"
+description = "Customs for AI coding agent tool calls — fast single-binary Rust hook fleet for Claude Code, Codex, Cursor, and Antigravity"
+license = "MIT"
+repository = "https://github.com/deeflect/nope"
+homepage = "https://github.com/deeflect/nope"
+readme = "README.md"
+keywords = ["ai-agents", "claude-code", "hooks", "security", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+
+[lints.cargo]
+redundant_homepage = "allow"
+
+[[bin]]
+name = "nope"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+libc = "0.2"
+regex = "1"
+rusqlite = "0.32"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tree-sitter = "0.25"
+tree-sitter-python = "0.25"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
