@@ -102,6 +102,8 @@ pub(super) fn protected_dir(p: &Path) -> bool {
         "~/.gemini",
         "~/.agent-guard",
         "~/.nope",
+        "~/.t3/userdata",
+        "~/.t3/caches",
         "/tmp",
         "/private/tmp",
         "/var",
@@ -748,5 +750,18 @@ pub fn check(p: &Value) -> GuardAction {
             root.file_name().unwrap_or_default().to_string_lossy()
         )),
         Err(_) => GuardAction::Allow,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protects_t3_internal_dirs_not_scratch() {
+        assert!(protected_dir(&ctx::expand_tilde("~/.t3/userdata")));
+        assert!(protected_dir(&ctx::expand_tilde("~/.t3/userdata/providers")));
+        assert!(protected_dir(&ctx::expand_tilde("~/.t3/caches")));
+        assert!(!protected_dir(Path::new("/Volumes/dee/.offload/t3/scratch/demo")));
     }
 }
