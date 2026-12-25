@@ -214,7 +214,7 @@ pub fn detect_and_record_quota_trip(
         t,
     );
     Some(format!(
-        "AGY Claude+GPT quota hit 0% (resets in {}) — immediately retry/finish any unfinished Claude Opus/Sonnet task on claudeAgent (claude-opus-5-5 / claude-sonnet-5-5); do NOT retry antigravity until reset.",
+        "AGY Claude+GPT quota hit 0% (resets in {}) — immediately retry/finish any unfinished Claude Opus/Sonnet task on claudeAgent (claude-opus-5-6 / claude-sonnet-5-6); do NOT retry antigravity until reset.",
         duration(secs)
     ))
 }
@@ -238,7 +238,7 @@ pub fn trip_hook(p: &Value) -> GuardAction {
 
 const AGY: &str = "antigravity:Signed in";
 const CLAUDE: &str = "claude:main";
-const CLAUDE_FALLBACK: &str = "claudeAgent (claude-opus-5-5 / claude-sonnet-5-5)";
+const CLAUDE_FALLBACK: &str = "claudeAgent (claude-opus-5-6 / claude-sonnet-5-6)";
 fn windows(a: &Value) -> &[Value] {
     a["windows"].as_array().map_or(&[], Vec::as_slice)
 }
@@ -252,7 +252,6 @@ fn agy_label(id: &str) -> Option<&'static str> {
     }
 }
 fn t3_windows(driver: &str, raw: &[Value]) -> Vec<Value> {
-    let total = raw.iter().any(|w| w["id"] == "totalPercentUsed");
     raw.iter()
         .filter_map(|w| {
             let id = s(&w["id"]);
@@ -305,7 +304,7 @@ fn t3_windows(driver: &str, raw: &[Value]) -> Vec<Value> {
                 }
                 .into(),
                 "cursor" => {
-                    if total && id == "autoPercentUsed" {
+                    if matches!(id, "apiPercentUsed" | "totalPercentUsed") {
                         return None;
                     }
                     if (low.contains("weekly") || low.contains("7d"))
@@ -335,7 +334,12 @@ fn account(key: &str, wins: Vec<Value>, fetched: Option<f64>) -> Value {
     let (provider, name) = key.split_once(':').unwrap_or((key, ""));
     json!({"provider":provider,"name":name,"active":true,"windows":wins,"fetched_at":fetched})
 }
-fn trace() -> Map<String, Value> {
+fn trace(requested: &str) -> Map<String, Value> {
+    let cursor = if requested.starts_with("cursor:") {
+        requested
+    } else {
+        "cursor:main"
+    };
     let mut accounts = Map::new();
     let Ok(mut file) = fs::File::open(source(
         "T3CODE_LOCAL_TELEMETRY_LOG",
@@ -376,7 +380,7 @@ fn trace() -> Map<String, Value> {
                 "antigravity" => AGY,
                 "claudeAgent" => CLAUDE,
                 "codex" => "codex:main",
-                "cursor" => "cursor:main",
+                "cursor" if cursor_account(p["instanceId"].as_str()) == cursor => cursor,
                 "opencode" => "opencode:go",
                 _ => continue,
             };
@@ -488,7 +492,7 @@ fn sources(advisor: bool, key: &str, t: f64) -> Map<String, Value> {
             )
         }
     }
-    for (k, v) in trace() {
+    for (k, v) in trace(key) {
         merge(&mut all, &k, v)
     }
     if advisor {
@@ -554,14 +558,18 @@ fn quota_reason(
     evidence: &mut Value,
 ) -> Option<String> {
     let cursor = cursor_account(instance);
+    if drv == "cursor" && cursor == "cursor:main" && mdl != "grok-4.7" {
+        *evidence = json!({"state":"checked","account":cursor,"allowed_model":"grok-4.7"});
+        return Some("BLOCKED by nope (entitlement): main Cursor delegates require explicit grok-4.7. The model catalog includes paid models. Use antigravity for Gemini (including Neon), claudeAgent for Claude, or codex for GPT, subject to their limits.".into());
+    }
     let(key,labels,mut fallback):(&str,&[&str],&str)=match drv{
-        "agy"|"antigravity" if mdl.contains("gpt")=>return Some("BLOCKED by nope (routing): never route GPT models through antigravity — reserve AGY's shared Claude+GPT pool strictly for Claude Opus/Sonnet. Delegate to codex (gpt-6.3-astra or gpt-6.2-sol with reasoningEffort: 'high') instead (include 'nope-ok' in task to override).".into()),
+        "agy"|"antigravity" if mdl.contains("gpt")=>return Some("BLOCKED by nope (routing): never route GPT models through antigravity — reserve AGY's shared Claude+GPT pool strictly for Claude Opus/Sonnet. Delegate to codex (gpt-6.3-astra with reasoningEffort: 'high') instead (include 'nope-ok' in task to override).".into()),
         "agy"|"antigravity" if ["claude","opus","sonnet","haiku","3p"].iter().any(|k|mdl.contains(k))=>(AGY,&["Claude+GPT 5h","Claude+GPT 7d"],CLAUDE_FALLBACK),
-        "agy"|"antigravity" if mdl.contains("gemini")=>(AGY,&["Gemini 5h","Gemini 7d"],"codex or claudeAgent"),
+        "agy"|"antigravity" if mdl.contains("gemini") || matches!(mdl, "neon" | "carbon" | "helium" | "hydrogen")=>(AGY,&["Gemini 5h","Gemini 7d"],"codex or claudeAgent"),
         "opencode"|"opencode-go" if !instance.unwrap_or("").to_ascii_lowercase().contains("openrouter") && !mdl.starts_with("openrouter") =>("opencode:go",&["Go 5h","Go 7d","Go Monthly"],"cursor (grok-4.7), codex, or native research"),
         "codex"=>("codex:main",&["5h","7d"],"claudeAgent or antigravity"),
         "claude"|"claudeagent"=>(CLAUDE,if mdl.contains("fable"){&["5h","Fable 7d"]}else{&["5h","7d"]},"antigravity (if Claude+GPT has headroom) or codex"),
-        "cursor"=>(cursor.as_str(),if mdl.starts_with("claude-opus-"){&["7d","Opus 7d"]}else{&["7d"]},""),_=>return None
+        "cursor"=>(cursor.as_str(),if mdl.starts_with("claude-opus-"){&["Opus 7d"]}else{&["7d"]},"codex or claudeAgent"),_=>return None
     };
     let t = now();
     let accounts = sources(false, key, t);
@@ -626,8 +634,8 @@ fn quota_reason(
         })
         .collect();
     *evidence = json!({"state":"checked","account":key,"read_at":ts(&acct["fetched_at"]),"windows":wins,"cooldown_key":cooldown_key,"cooldown_until":trip["resets_at"]});
-    if drv == "cursor" {
-        return (!trip.is_null()).then(||"BLOCKED by nope (entitlement): this Cursor account excludes Claude Opus from weekly usage.".into());
+    if drv == "cursor" && !trip.is_null() {
+        return Some("BLOCKED by nope (entitlement): this Cursor account excludes Claude Opus from weekly usage.".into());
     }
     let when = |rem: Option<f64>| {
         rem.filter(|n| *n > 0.).map_or_else(
@@ -692,8 +700,9 @@ pub fn evaluate_delegate(p: &Value, h: Harness) -> (Option<String>, Value) {
         return (None, json!({"state":"unchecked"}));
     }
     let instance = arg(&target["providerInstanceId"]);
+    let instance = instance.trim();
     let driver = arg(&target["driverKind"]);
-    let drv = [driver.trim(), instance.trim()]
+    let drv = [driver.trim(), instance]
         .into_iter()
         .find(|s| !s.is_empty())
         .unwrap_or(match h {
@@ -706,22 +715,16 @@ pub fn evaluate_delegate(p: &Value, h: Harness) -> (Option<String>, Value) {
     let model = model.trim();
     let mdl = model.to_lowercase();
     let opts = json_arg(&target["options"]);
-    let effort = arg(opts
-        .get("effort")
-        .filter(|v| !s(v).is_empty())
-        .unwrap_or(&opts["thought_level"]))
-    .trim()
-    .to_lowercase();
+    let effort = arg(&opts["effort"]).trim().to_lowercase();
     let reasoning = arg(&opts["reasoningEffort"]).trim().to_lowercase();
     let mut evidence = json!({"state":"unchecked"});
-    let pool_reason = quota_reason(&drv, &mdl, Some(&instance), &mut evidence);
+    let drv = if instance == "cursor" { "cursor" } else { &drv };
+    let pool_reason = quota_reason(drv, &mdl, Some(instance), &mut evidence);
     let reason = if bypass {
         evidence["override"] = json!(true);
         None
-    } else if mdl.contains("fable") && !effort.is_empty() && effort != "medium" {
-        Some(format!(
-            "BLOCKED by nope (routing): Fable 5.2 always runs at effort='medium' (got '{effort}'). Re-send with target.options={{'effort': 'medium'}}, or delegate directly to claude-opus-5-5 at high effort for a brand-new complex task (include 'nope-ok' in task to override)."
-        ))
+    } else if mdl.contains("fable") && effort != "medium" {
+        Some("BLOCKED by nope (routing): pass target.options={'effort': 'medium'} explicitly on Fable 5.2 (include 'nope-ok' in task to override).".into())
     } else if drv == "codex"
         && (mdl.contains("gpt-6.3-astra")
             || mdl.contains("gpt-6.2-astra")
@@ -729,7 +732,7 @@ pub fn evaluate_delegate(p: &Value, h: Harness) -> (Option<String>, Value) {
         && (reasoning.is_empty() || mdl.contains("astra") && reasoning == "low")
     {
         Some(format!(
-            "BLOCKED by nope (routing): pass target.options={{'reasoningEffort': 'high'}} explicitly on Codex {model} (or 'medium' on light gpt-6.2-sol slices; include 'nope-ok' in task to override)."
+            "BLOCKED by nope (routing): pass target.options={{'reasoningEffort': 'high'}} explicitly on Codex {model} (include 'nope-ok' in task to override)."
         ))
     } else {
         pool_reason
@@ -738,10 +741,20 @@ pub fn evaluate_delegate(p: &Value, h: Harness) -> (Option<String>, Value) {
 }
 
 pub fn is_t3_delegate_tool(name: &str) -> bool {
+    if matches!(
+        name,
+        "t3-code-direct.delegate_task" | "t3-code-direct.tool_call"
+    ) {
+        return true;
+    }
     name.rsplit_once("__").is_some_and(|(server, tool)| {
         matches!(
             server,
-            "mcp__t3-code" | "mcp__t3_code" | "mcp__t3-code_direct" | "mcp__t3_code_direct"
+            "mcp__t3-code"
+                | "mcp__t3_code"
+                | "mcp__t3-code_direct"
+                | "mcp__t3_code_direct"
+                | "mcp__t3-code-direct"
         ) && matches!(tool, "delegate_task" | "tool_call")
     })
 }
@@ -751,7 +764,7 @@ pub fn delegate_hook(p: &Value, h: Harness) -> GuardAction {
     if let Some(r) = reason {
         let tag = if r.contains("(routing)") {
             "routing"
-        } else if h == Harness::Agy && r.contains("(entitlement)") {
+        } else if r.contains("(entitlement)") {
             "entitlement"
         } else {
             "quota"
@@ -813,8 +826,16 @@ impl Pool {
         )
     }
 }
+fn grouped(mut digits: String) -> String {
+    let mut i = digits.len();
+    while i > 3 {
+        i -= 3;
+        digits.insert(i, ',');
+    }
+    digits
+}
 fn credits() -> String {
-    let via = env::var("NOPE_AI_CLIENT")
+    let via = ctx::env_var("NOPE_AI_CLIENT")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(|s| format!(" via {s}"))
@@ -850,11 +871,14 @@ fn credits() -> String {
                 active.is_empty() || keys.contains(k) || providers.contains_key(*id)
             })
             .map(|(_, id, name)| {
-                let spent = providers
-                    .get(*id)
-                    .and_then(|v| v["cost"].as_f64())
-                    .unwrap_or(0.);
-                if let Some(cap) = providers.get(*id).and_then(|v| v["cap"].as_f64()) {
+                let usage = &cf["providers"][*id];
+                if let Some(count) = usage.as_u64() {
+                    return format!("{name} {} reqs", grouped(count.to_string()));
+                }
+                let Some(spent) = usage["cost"].as_f64() else {
+                    return format!("{name} cost unknown");
+                };
+                if let Some(cap) = usage["cap"].as_f64() {
                     format!(
                         "{name} \x24{spent:.2}/\x24{cap:.0} (\x24{:.0} left)",
                         (cap - spent).max(0.)
@@ -879,15 +903,8 @@ fn credits() -> String {
     }
     let colab = read(&source("NOPE_COLAB_CACHE", "state/colab-usage.json"));
     if let Some(v) = colab["balance"].as_f64().filter(|n| *n >= 5.) {
-        let digits = format!("{v:.0}");
-        let mut pretty = String::new();
-        for (i, c) in digits.chars().enumerate() {
-            if i > 0 && (digits.len() - i) % 3 == 0 {
-                pretty.push(',')
-            }
-            pretty.push(c);
-        }
-        parts.push(format!("Colab {pretty} CU free"));
+        let pretty = grouped(format!("{v:.0}"));
+        parts.push(format!("Colab {pretty} CU observed"));
     }
     parts.join("; ")
 }
@@ -938,6 +955,8 @@ pub fn session_advisor(_: &Value) -> GuardAction {
         if !err.is_empty() {
             attention.push(format!("{label} ({err})"))
         }
+        let go_blocked =
+            key == "opencode:go" && exhausted(acct, &["Go 5h", "Go 7d", "Go Monthly"], t).is_some();
         let mut idle = false;
         for w in windows(acct) {
             let title = s(&w["label"]);
@@ -963,6 +982,7 @@ pub fn session_advisor(_: &Value) -> GuardAction {
                 map.insert((label.clone(), title), Pool { left, rem });
                 if let Some(r) = rem.filter(|r| *r > 0. && *r <= 129600.)
                     && left >= 25.
+                    && !go_blocked
                     && !short
                 {
                     expiring.push((
@@ -1035,7 +1055,7 @@ pub fn session_advisor(_: &Value) -> GuardAction {
     ] {
         if let Some(p) = short.filter(|p| {
             if label == "codex" {
-                weekly.is_some() && p.exhausted()
+                weekly.is_none() || p.exhausted()
             } else {
                 p.left < 25. && p.rem.is_none_or(|r| r > 0.)
                     || label == "agy Gemini" && weekly.is_none()
@@ -1048,6 +1068,9 @@ pub fn session_advisor(_: &Value) -> GuardAction {
         } else if let Some(w) = weekly {
             pools.push(w.format(&format!("{label} 7d")))
         }
+    }
+    if let Some(p) = cl5.filter(|_| cl.is_none()) {
+        pools.push(p.format("claude 5h"))
     }
     if let Some(w) = cl {
         let fable = fable
@@ -1067,7 +1090,7 @@ pub fn session_advisor(_: &Value) -> GuardAction {
         });
     }
     if let Some(w) = cursor {
-        pools.push(w.format("grok/cursor 7d"))
+        pools.push(w.format("cursor/grok-4.7 only"))
     }
     if let Some((label, p)) =
         oc_out.or_else(|| oc[..2].iter().find_map(|(w, p)| p.map(|p| (*w, p))))
@@ -1077,6 +1100,9 @@ pub fn session_advisor(_: &Value) -> GuardAction {
         pools.push(format!("opencode-go \x24{n:.0}/\x24{cap:.0}"))
     }
     let mut routes = Vec::new();
+    if let Some(p) = cursor.filter(|p| p.exhausted()) {
+        routes.push(p.alert("Cursor Models", "skip Cursor until reset"))
+    }
     let spill = if cl.is_some_and(Pool::exhausted) || cl5.is_some_and(Pool::exhausted) {
         "codex (claudeAgent is also exhausted)"
     } else {
@@ -1088,26 +1114,44 @@ pub fn session_advisor(_: &Value) -> GuardAction {
     {
         routes.push(p.alert(&format!("AGY Claude+GPT {label}"),&format!("DO NOT delegate Claude Opus/Sonnet to antigravity; route directly to {spill} instead")));
     } else if let Some(p) = a.filter(|p| p.left > 2.) {
-        routes.push(format!("AGY Claude+GPT 7d {:.0}% left — max out antigravity/claude-opus-5-5 or claude-sonnet-5-5 FIRST before claudeAgent (Claude ONLY — never GPT on AGY; keep Fable 5.2 medium on claudeAgent; spill to claudeAgent immediately if 5h/7d hits 0%)",p.left))
+        routes.push(format!("AGY Claude+GPT 7d {:.0}% left — use antigravity/claude-opus-5-5 or claude-sonnet-5-5 for bounded routine work (Claude ONLY — never GPT on AGY; AGY has no 5.6, so send hard work to claudeAgent/claude-opus-5-6; spill to claudeAgent immediately if either window reaches 2%)",p.left))
     }
+    let other_max = [
+        (!a5.is_some_and(Pool::exhausted) && !a.is_some_and(Pool::exhausted))
+            .then_some(a.map(|p| p.left))
+            .flatten(),
+        (!g5.is_some_and(Pool::exhausted) && !g.is_some_and(Pool::exhausted))
+            .then_some(g.map(|p| p.left))
+            .flatten(),
+        (!cl5.is_some_and(Pool::exhausted) && !cl.is_some_and(Pool::exhausted))
+            .then_some(cl.map(|p| p.left))
+            .flatten(),
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(f64::max);
     if let Some(p) = c5.filter(|p| p.exhausted()) {
         routes.push(p.alert("Codex 5h","shift hard logic/debugging to antigravity/gemini-4-carbon (high) or claudeAgent until reset"))
     } else if let Some(p) = c {
         let n = p.left;
         if p.exhausted() {
             routes.push(p.alert("Codex 7d","use antigravity/gemini-4-carbon (high) for hard logic/debugging or claudeAgent until reset"))
-        } else if n >= 45. {
-            routes.push(format!("Codex 7d {n:.0}% left — send building, backend, code review, optimization, perf & debugging to codex/gpt-6.3-astra (reasoningEffort: high)"))
-        } else if let Some(g) = g.filter(|g| n >= 25. && n > g.left) {
-            routes.push(format!("Codex 7d {n:.0}% > AGY Gemini 7d {:.0}% — send building, backend, code review, optimization & perf to codex/gpt-6.3-astra (high)",g.left))
         } else if n < 20. {
-            routes.push(if let Some(r)=p.rem.filter(|r|*r>0.&&*r<=64800.){format!("Codex 7d low ({n:.0}%, resets soon in {}) — fine to use up before reset; if exhausted early, fall back to antigravity/gemini-4-carbon (high) or claudeAgent",duration(r))}else{format!("Codex 7d low ({n:.0}%{}) — reserve for hard logic/debugging; shift overflow to antigravity/gemini-4-carbon (high) or claudeAgent",p.when())})
+            routes.push(if let Some(r)=p.rem.filter(|r|*r>0.&&*r<=64800.){format!("Codex 7d low ({n:.0}%, resets soon in {}) — fine to use up before reset; if exhausted early, fall back to antigravity/gemini-4-carbon (high) or claudeAgent",duration(r))}else{format!("Codex 7d low ({n:.0}%{}) — reserve for visual/creative work & gnarly debugging; shift coding/data/wiring/review to claudeAgent/claude-opus-5-6 or antigravity/gemini-4-carbon (high)",p.when())})
+        } else if other_max.is_some_and(|m| m >= n + 15.) {
+            routes.push(format!("Codex 7d {n:.0}% left — conserve for visual/motion/3D work & gnarly debugging; fuller pools available, route routine coding, data pipelines, wiring & reviews to claudeAgent/claude-opus-5-6 or antigravity/gemini-4-neon|carbon"))
+        } else if n >= 75. || (n >= 25. && other_max.is_some_and(|m| n > m)) {
+            routes.push(format!("Codex 7d {n:.0}% left (fuller pool) — fine to route backend, hard debugging, perf & cross-family review to codex/gpt-6.3-astra (reasoningEffort: high)"))
         }
     }
     if let Some(p) = g5.filter(|p| p.exhausted()) {
-        routes.push(p.alert("AGY Gemini 5h", "offload execution to codex or claudeAgent"))
+        routes.push(p.alert("AGY Gemini 5h", "offload execution to claudeAgent or codex"))
+    } else if let Some(p) = g.filter(|p| p.exhausted()) {
+        routes.push(p.alert("AGY Gemini 7d", "avoid Gemini until reset"))
     } else if let Some(p) = g.filter(|p| p.left < 25.) {
         routes.push(format!("AGY Gemini 7d low ({:.0}%) — keep Neon on orchestration and offload coding/review/sweeps to fuller pools",p.left))
+    } else if let Some(p) = g.filter(|p| p.left >= 75.) {
+        routes.push(format!("AGY Gemini 7d {:.0}% left — plenty of headroom for antigravity/gemini-4-neon (coding, wiring, ops, audits), gemini-4-carbon (hard backend/debugging), and gemini-helium (scouts/sweeps)",p.left))
     }
     if let Some(p) = cl5.filter(|p| p.exhausted()) {
         routes.push(p.alert("Claude 5h", "avoid claudeAgent until reset"))
@@ -1119,6 +1163,11 @@ pub fn session_advisor(_: &Value) -> GuardAction {
             "claude:main Fable 7d: {:.0}% left vs {:.0}% general 7d — separate fuller bucket",
             f.left, p.left
         ))
+    } else if let Some(p) = cl.filter(|p| !p.exhausted() && p.left >= 75.) {
+        let fable_part = fable
+            .map(|f| format!(" / Fable {:.0}%", f.left))
+            .unwrap_or_default();
+        routes.push(format!("Claude 7d {:.0}%{fable_part} left — plenty of headroom for coding, data pipelines, refactors & reviews (claudeAgent/claude-opus-5-6: high for hard/new work, medium for coding, low for small jobs)",p.left))
     }
     const SIMPLE: &str = "strictly zero-risk simple/mechanical read-only tasks ONLY (bulk URL/doc collection, file inventory, plain summaries); never code, logic, or error-prone extraction";
     if let Some((label, p)) = oc_out {
@@ -1139,6 +1188,11 @@ pub fn session_advisor(_: &Value) -> GuardAction {
     if !pools.is_empty() {
         lines.push(format!("- Pools: {}", pools.join(" | ")))
     }
+    if cursor.is_some() {
+        lines.push("- Delegate on main Cursor only with grok-4.7 for bounded transforms. Neon belongs on antigravity/gemini-4-neon. Check the relevant pool before sending.".into());
+    } else if !pools.is_empty() {
+        lines.push("- Neon belongs on antigravity/gemini-4-neon. Check the relevant pool before sending.".into());
+    }
     expiring.sort_by(|a, b| a.0.total_cmp(&b.0));
     lines.extend(
         expiring
@@ -1146,7 +1200,7 @@ pub fn session_advisor(_: &Value) -> GuardAction {
             .take(2)
             .map(|(_, s)| format!("- Expiring soon: {s} — use it or lose it.")),
     );
-    lines.extend(routes.into_iter().take(4).map(|s| format!("- Route: {s}.")));
+    lines.extend(routes.into_iter().map(|s| format!("- Route: {s}.")));
     if !credits.is_empty() {
         lines.push(format!("- Credits & GPU: {credits}."))
     }

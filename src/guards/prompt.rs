@@ -21,14 +21,22 @@ whatever the user picks — including "keep going". One stuck bug must not derai
 
 use crate::core::{
     ctx,
-    event::GuardAction,
+    event::{GuardAction, Harness},
     state::{DEFAULT_TTL_SECS, StateDb},
 };
 use regex::Regex;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use serde_json::Value;
-use std::{collections::HashSet, fs, path::Path, sync::LazyLock};
-fn unwrap_t3_user_request(s: &str) -> String {
+use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    fs,
+    io::{Read, Write},
+    net::{SocketAddr, TcpStream},
+    path::Path,
+    sync::LazyLock,
+    time::Duration,
+};
+fn unwrap_t3_user_request(s: String) -> String {
     if let Some(start) = s.rfind("<user_request>") {
         let after = &s[start + "<user_request>".len()..];
         if let Some(end) = after.find("</user_request>") {
@@ -38,9 +46,12 @@ fn unwrap_t3_user_request(s: &str) -> String {
             }
         }
     }
-    s.to_owned()
+    s
 }
 pub(super) fn prompt_text(p: &Value, parts: bool) -> Option<String> {
+    raw_prompt_text(p, parts).map(unwrap_t3_user_request)
+}
+fn raw_prompt_text(p: &Value, parts: bool) -> Option<String> {
     for k in [
         "prompt",
         "user_prompt",
@@ -50,7 +61,7 @@ pub(super) fn prompt_text(p: &Value, parts: bool) -> Option<String> {
         "text",
     ] {
         if let Some(s) = p[k].as_str().filter(|s| !s.trim().is_empty()) {
-            return Some(unwrap_t3_user_request(s));
+            return Some(s.to_owned());
         }
         if parts && let Some(arr) = p[k].as_array() {
             let text = arr
@@ -61,7 +72,7 @@ pub(super) fn prompt_text(p: &Value, parts: bool) -> Option<String> {
                 .collect::<Vec<_>>()
                 .join("\n");
             if !text.is_empty() {
-                return Some(unwrap_t3_user_request(&text));
+                return Some(text);
             }
         }
     }
@@ -304,5 +315,107 @@ pub fn check_tail(p: &Value) -> GuardAction {
         GuardAction::Context(TAIL_NUDGE.into())
     } else {
         GuardAction::Allow
+    }
+}
+
+fn translate_via_addr(addr: SocketAddr, body: &str) -> Option<String> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(80)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(850)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let req = format!(
+        "POST /translate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut raw = Vec::with_capacity(1024);
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw);
+    let (_, resp_body) = text.split_once("\r\n\r\n")?;
+    let parsed: Value = serde_json::from_str(resp_body.trim()).ok()?;
+    let inject = parsed["inject"].as_str()?.trim();
+    if inject.is_empty() {
+        None
+    } else {
+        Some(inject.to_owned())
+    }
+}
+
+pub fn check_translate(p: &Value, harness: Harness) -> GuardAction {
+    if ctx::is_headless()
+        || std::env::var_os("NOPE_NO_TRANSLATE").is_some()
+        || (std::env::var_os("NOPE_TRANSLATOR_ADDR").is_none()
+            && !ctx::home_dir().join(".nope/translator/config.json").is_file())
+    {
+        return GuardAction::Allow;
+    }
+    let Some(raw) = raw_prompt_text(p, true) else {
+        return GuardAction::Allow;
+    };
+    if raw.trim_start().starts_with("[T3 Code:") {
+        return GuardAction::Allow;
+    }
+    let txt = unwrap_t3_user_request(raw);
+    let trimmed = txt.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with(['/', '!', '<'])
+        || trimmed.starts_with("[T3 Code:")
+    {
+        return GuardAction::Allow;
+    }
+    let addr: SocketAddr = std::env::var("NOPE_TRANSLATOR_ADDR")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 7742)));
+    let cwd = p["cwd"]
+        .as_str()
+        .or_else(|| p["workspacePath"].as_str())
+        .unwrap_or("");
+    let body = json!({
+        "session_id": ctx::session_id(p),
+        "harness": harness.as_str(),
+        "cwd": cwd,
+        "prompt": trimmed,
+    })
+    .to_string();
+    match translate_via_addr(addr, &body) {
+        Some(inject) => GuardAction::Context(inject),
+        None => GuardAction::Allow,
+    }
+}
+
+#[cfg(test)]
+mod translate_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn fail_open_when_daemon_unreachable() {
+        let dead = SocketAddr::from(([127, 0, 0, 1], 1));
+        assert_eq!(translate_via_addr(dead, "{}"), None);
+    }
+
+    #[test]
+    fn injects_brief_from_local_daemon() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf);
+            let resp = r#"{"inject":"<intent-brief>personal os = iPad</intent-brief>"}"#;
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp.len(),
+                resp
+            );
+            sock.write_all(http.as_bytes()).unwrap();
+        });
+        let got = translate_via_addr(addr, r#"{"prompt":"personal os app"}"#);
+        handle.join().unwrap();
+        assert_eq!(
+            got.as_deref(),
+            Some("<intent-brief>personal os = iPad</intent-brief>")
+        );
     }
 }

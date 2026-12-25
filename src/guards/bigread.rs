@@ -87,7 +87,7 @@ pub fn check(payload: &Value) -> GuardAction {
         let end = parse_int(&ti["EndLine"]).or_else(|| parse_int(&ti["end_line"]))?;
         (start > 0 && end >= start).then_some(end - start + 1)
     });
-    if truth(&ti["pages"]) || n.is_some_and(|v| (1..=max_lines).contains(&v)) {
+    if n.is_some_and(|v| (1..=max_lines).contains(&v)) {
         return GuardAction::Allow;
     }
     if let Some(msg) = ["file_path", "filePath", "path"]

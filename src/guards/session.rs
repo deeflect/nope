@@ -92,10 +92,14 @@ fn excerpt(body: &str) -> String {
         .join("\n");
     let act = first(&act, 900);
     let marker = "\n[Excerpt; read the file for remaining detail.]\n";
-    format!(
-        "{}{marker}{act}",
-        first(body, 1800 - marker.chars().count() - act.chars().count())
-    )
+    let head = first(body, 1800 - marker.chars().count() - act.chars().count());
+    // A Next action that starts inside the head would print twice; cut the head there.
+    let head = sections
+        .first()
+        .and_then(|v| v.lines().next())
+        .and_then(|l| head.find(l))
+        .map_or(head, |i| &head[..i]);
+    format!("{head}{marker}{act}")
 }
 fn compactions() -> String {
     read(&ctx::state_dir().join("compactions.log")).unwrap_or_default()
@@ -900,5 +904,18 @@ pub fn run_handoff_pack_cli(args: &[String]) -> u8 {
             eprintln!("{e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::excerpt;
+
+    #[test]
+    fn excerpt_prints_an_early_next_action_once() {
+        let body = format!("# H\n\n## Next action\n- do it\n\n## Notes\n{}", "x ".repeat(1500));
+        let out = excerpt(&body);
+        assert_eq!(out.matches("## Next action").count(), 1, "{out}");
+        assert!(out.contains("- do it") && out.starts_with("# H"));
     }
 }

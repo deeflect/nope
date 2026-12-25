@@ -1,4 +1,5 @@
 pub mod bigread;
+mod deploy;
 pub mod gitguard;
 pub mod post;
 pub mod privacy;
@@ -6,5 +7,6 @@ pub mod prompt;
 pub mod quota;
 pub mod safebash;
 pub mod session;
+mod skills;
 pub mod subagent;
 pub mod verify;

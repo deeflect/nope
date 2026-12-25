@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 const STREAK_TTL_SECS: i64 = 3600;
-const FAIL_THRESHOLD: u64 = 3;
+const FAIL_THRESHOLD: u64 = 2;
 const EDIT_THRESHOLD: u64 = 6;
 
 fn output_limit() -> usize {

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_TTL_SECS: i64 = 7 * 86_400;
+pub const BASELINE_TTL_SECS: i64 = 86_400;
 const GC_INTERVAL_SECS: i64 = 3600;
 
 /// Single SQLite WAL store replacing thousands of flat files in `~/.nope/state/`.
@@ -25,6 +26,8 @@ impl StateDb {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600));
         }
+        // Lets force_gc hand freed pages back to the OS; existing files switch on their next VACUUM.
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         #[cfg(unix)]
@@ -88,10 +91,10 @@ impl StateDb {
             .optional()?;
         if let Some((val, expires_at)) = row {
             // Keep active long-running sessions from expiring mid-flight.
-            if expires_at - now < DEFAULT_TTL_SECS / 2 && key.starts_with("baseline") {
+            if expires_at - now < BASELINE_TTL_SECS / 2 && key.starts_with("baseline") {
                 let _ = self.conn.execute(
                     "UPDATE kv SET expires_at = ?1 WHERE key = ?2",
-                    params![now.saturating_add(DEFAULT_TTL_SECS), key],
+                    params![now.saturating_add(BASELINE_TTL_SECS), key],
                 );
             }
             return Ok(Some(val));
@@ -197,6 +200,16 @@ impl StateDb {
         let n = self
             .conn
             .execute("DELETE FROM kv WHERE expires_at <= ?1", params![now])?;
+        if n > 0 {
+            // Without this the file stays at its high-water mark (227 MB of mostly dead baselines).
+            // incremental_vacuum frees pages as it is stepped, so drain it.
+            let _ = self.conn.prepare("PRAGMA incremental_vacuum").and_then(|mut s| {
+                let mut rows = s.raw_query();
+                while rows.next()?.is_some() {}
+                Ok(())
+            });
+            let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)"); // never waits on readers
+        }
         let _ = self.conn.execute(
             "INSERT INTO meta(key, value) VALUES ('last_gc', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",

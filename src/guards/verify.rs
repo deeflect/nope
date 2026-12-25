@@ -6,7 +6,7 @@ use super::{
 use crate::core::{
     ctx,
     event::{GuardAction, Harness},
-    state::{DEFAULT_TTL_SECS, StateDb},
+    state::{BASELINE_TTL_SECS, DEFAULT_TTL_SECS, StateDb},
 };
 use serde_json::{Value, json};
 use std::{
@@ -68,28 +68,42 @@ fn script(s: &str) -> bool {
                 .iter()
                 .any(|p| s.ends_with(p))
 }
-fn single(mut parts: &[String]) -> bool {
+fn single(parts: &[String]) -> bool {
+    check_kind(parts).is_some()
+}
+
+fn check_kind(mut parts: &[String]) -> Option<&'static str> {
     loop {
-        let Some((head, mut args)) = parts.split_first() else {
-            return false;
-        };
+        let (head, mut args) = parts.split_first()?;
         let head = head.rsplit('/').next().unwrap();
-        if args
-            .iter()
-            .any(|a| matches!(a.as_str(), "--help" | "-h" | "--version" | "-V"))
-        {
-            return false;
+        if args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "--help"
+                    | "-h"
+                    | "--version"
+                    | "-V"
+                    | "--list"
+                    | "--collect-only"
+                    | "--co"
+                    | "--collectonly"
+                    | "--dry-run"
+                    | "--listTests"
+                    | "--showConfig"
+                    | "--list-tests"
+                    | "-DskipTests"
+            )
+        }) {
+            return None;
         }
         let first = |args: &[String], names: &[&str]| {
             args.first().is_some_and(|s| names.contains(&s.as_str()))
         };
-        return match head {
+        let recognized = match head {
             "cap" => {
-                let Some(i) = args.iter().position(|s| s == "--") else {
-                    return false;
-                };
+                let i = args.iter().position(|s| s == "--")?;
                 if i > 1 || (i == 1 && !re!(r"^\d+$").is_match(&args[0])) {
-                    return false;
+                    return None;
                 }
                 parts = &args[i + 1..];
                 continue;
@@ -107,15 +121,16 @@ fn single(mut parts: &[String]) -> bool {
                     .first()
                     .is_some_and(|s| re!(r"^\d+(?:\.\d+)?[smhd]?$").is_match(s))
                 {
-                    return false;
+                    return None;
                 }
                 parts = &args[1..];
                 continue;
             }
             "pytest" | "unittest" | "jest" | "vitest" | "mocha" | "rspec" | "phpunit" | "tsc"
             | "eslint" | "oxlint" | "flake8" | "mypy" | "pylint" | "swiftlint" | "shellcheck"
-            | "bats" | "playwright" | "check.sh" => true,
-            "just" => args == ["check"],
+            | "bats" | "check.sh" => !first(args, &["list"]),
+            "playwright" => first(args, &["test"]),
+            "just" => matches!(args, [a] if matches!(a.as_str(), "check" | "verify" | "test")),
             "ruff" => first(args, &["check"]),
             "make" | "gradle" => first(args, &["test", "build", "check", "lint"]),
             "mvn" | "xcodebuild" => {
@@ -131,21 +146,20 @@ fn single(mut parts: &[String]) -> bool {
             "python" | "python3" if first(args, &["-m"]) => {
                 first(&args[1..], &["pytest", "unittest", "compileall"])
             }
-            "python" | "python3" => {
-                args.first().is_some_and(|s| {
-                    let base = s.rsplit('/').next().unwrap();
-                    base.ends_with(".py")
-                        && (base.starts_with("test_")
-                            || base.ends_with("_test.py")
-                            || base.starts_with("validate_")
-                            || base.starts_with("check_")
-                            || base.ends_with("_check.py")
-                            || args
-                                .iter()
-                                .skip(1)
-                                .any(|a| matches!(a.as_str(), "--selftest" | "--self-test" | "--check")))
-                })
-            }
+            "python" | "python3" => args.first().is_some_and(|s| {
+                let base = s.rsplit('/').next().unwrap();
+                base.ends_with(".py")
+                    && (base.starts_with("test_")
+                        || base.ends_with("_test.py")
+                        || base.starts_with("validate_")
+                        || base.starts_with("check_")
+                        || base.ends_with("_check.py")
+                        || args.iter().skip(1).any(|a| {
+                            matches!(a.as_str(), "--selftest" | "--self-test" | "--check")
+                        }))
+            }),
+            "node" if first(args, &["--test"]) => return Some("test"),
+            "node" if first(args, &["--check"]) => args.len() == 2 && !args[1].starts_with('-'),
             "node" | "tsx" => {
                 if head == "node" {
                     while first(
@@ -175,7 +189,7 @@ fn single(mut parts: &[String]) -> bool {
                     parts = &args[1..];
                     continue;
                 }
-                first(
+                if first(
                     args,
                     &[
                         "tsc",
@@ -186,8 +200,13 @@ fn single(mut parts: &[String]) -> bool {
                         "playwright",
                         "pytest",
                         "mypy",
+                        "ruff",
                     ],
-                ) || args.get(..2).is_some_and(|a| a == ["ruff", "check"])
+                ) {
+                    parts = args;
+                    continue;
+                }
+                false
             }
             "npm" | "pnpm" | "yarn" | "bun" | "vp" => {
                 while args.len() >= 2
@@ -217,15 +236,49 @@ fn single(mut parts: &[String]) -> bool {
                 first(args, &["test", "build", "lint", "typecheck", "check"])
                     || first(args, &["run"]) && args.get(1).is_some_and(|s| script(s))
             }
-            "cargo" | "go" | "swift" => first(
-                args,
-                &["test", "nextest", "build", "vet", "clippy", "check"],
-            ),
+            "cargo" | "go" | "swift" => {
+                first(args, &["test", "build", "vet", "clippy", "check"])
+                    || head == "cargo" && args.get(..2).is_some_and(|a| a == ["nextest", "run"])
+            }
             "biome" => first(args, &["check", "lint"]),
             "deno" => first(args, &["test", "check", "lint"]),
             "zig" => first(args, &["build", "test"]),
             _ => false,
         };
+        if !recognized {
+            return None;
+        }
+        let verb = match head {
+            "npm" | "pnpm" | "yarn" | "bun" | "vp" => {
+                args.get(usize::from(first(args, &["run"])))?.as_str()
+            }
+            "python" | "python3" => args
+                .get(usize::from(first(args, &["-m"])))?
+                .rsplit('/')
+                .next()?,
+            "mvn" | "xcodebuild" if args.iter().any(|s| s == "test") => "test",
+            "mvn" | "xcodebuild" | "cmake" => "build",
+            "make" | "gradle" | "cargo" | "go" | "swift" | "deno" | "zig" | "biome" => {
+                args.first()?.as_str()
+            }
+            _ => head,
+        };
+        return Some(match verb {
+            _ if args.iter().any(|s| s == "--no-run") => "build",
+            "test" | "pytest" | "unittest" | "vitest" | "jest" | "mocha" | "rspec"
+            | "playwright" | "phpunit" | "bats" | "nextest" | "scenarios:prove" => "test",
+            v if v.starts_with("test:")
+                || v.ends_with(":test")
+                || v.starts_with("test_") && v.ends_with(".py")
+                || v.ends_with("_test.py") =>
+            {
+                "test"
+            }
+            "build" | "compileall" => "build",
+            "clippy" | "ruff" | "lint" | "eslint" | "oxlint" | "shellcheck" | "mypy" | "tsc"
+            | "typecheck" | "flake8" | "pylint" | "swiftlint" | "vet" => "lint",
+            _ => "check",
+        });
     }
 }
 pub fn check_command(cmd: &str) -> bool {
@@ -241,6 +294,67 @@ pub fn check_command(cmd: &str) -> bool {
     }
     let segs: Vec<&[String]> = words.split(|w| w == "&&").collect();
     !segs.is_empty() && segs.iter().all(|s| !s.is_empty()) && single(segs[segs.len() - 1])
+}
+/// `set -o pipefail; <check> | <trimmer> | …` (also `-eo`, `-uo`, `-euo`, `-ueo`, or `&&` after it):
+/// pipefail makes the pipeline fail whenever the check fails, and the trimmers only shorten output.
+/// Returns the check part. Any other shape, including anything this cannot read exactly, is no proof.
+pub fn pipefail_check(cmd: &str) -> Option<&str> {
+    let rest =
+        re!(r"^[\x20\t]*set[\x20\t]+-(?:e|u|eu|ue)?o[\x20\t]+pipefail[\x20\t]*(?:;|&&)(.*)$")
+            .captures(cmd)?
+            .get(1)?
+            .as_str();
+    // Separators, groups, substitutions, escapes and comments could run something after the pipeline
+    // or hide where it ends.
+    if rest.contains([';', '\n', '\r', '`', '\\', '(', ')', '{', '}', '<', '#', '!'])
+        || rest.contains("||")
+        || rest.contains("|&")
+        // `&&` and the check's trailing `2>&1` are the only `&` and `>` allowed; `cmd&` backgrounds.
+        || rest.replace("&&", "").replace("2>&1", "").contains(['&', '>'])
+    {
+        return None;
+    }
+    let mut stages = rest.split('|');
+    let check = stages.next()?;
+    // Only `cd <dir> &&` may come before the check: `exit 0 && pytest` would end the shell with 0.
+    if !check_command(check)
+        || !split_shell(check, false)?
+            .split(|w| w == "&&")
+            .rev()
+            .skip(1)
+            .all(|seg| matches!(seg, [cd, _] if cd == "cd"))
+    {
+        return None;
+    }
+    for stage in stages {
+        if stage.contains(['&', '>', '$']) {
+            return None;
+        }
+        // Unbalanced quotes mean a `|` was inside them.
+        let words = split_shell(stage, false)?;
+        let args = words.get(1..)?;
+        // Only flags that read: `tee`, sed `w`/`e` and `rg --pre` could rewrite files after the check read them.
+        let ok = match words[0].as_str() {
+            "tail" | "head" => args
+                .iter()
+                .all(|a| re!(r"^(?:-n|(?:-n)?[+-]?[0-9]+)$").is_match(a)),
+            "grep" | "rg" => args.iter().all(|a| {
+                !a.starts_with('-') || re!(r"^-(?:[EFivnwxc]+|[ABCm][0-9]*|e)$").is_match(a)
+            }),
+            "wc" => args.iter().all(|a| re!(r"^-[lwcm]+$").is_match(a)),
+            "cat" => args.is_empty(),
+            "sed" => {
+                args.len() == 2
+                    && args[0] == "-n"
+                    && re!(r"^(?:(?:[0-9]+|/[^/]*/)(?:,(?:[0-9]+|/[^/]*/))?)?p$").is_match(&args[1])
+            }
+            _ => false,
+        };
+        if !ok {
+            return None;
+        }
+    }
+    Some(check)
 }
 fn response(p: &Value) -> &Value {
     ["tool_response", "toolResponse"]
@@ -261,9 +375,16 @@ fn outcome(p: &Value, h: Harness) -> Option<bool> {
     }
     let mut res = response(p);
     if res.is_object() {
-        if ["is_error", "isError", "interrupted"]
-            .iter()
-            .any(|k| truth(&res[k]))
+        // Claude Code reports some non-zero exits as success, e.g. exit 1 of a pipeline ending in grep or rg.
+        if [
+            "is_error",
+            "isError",
+            "interrupted",
+            "returnCodeInterpretation",
+            "exitMeaning",
+        ]
+        .iter()
+        .any(|k| truth(&res[k]))
         {
             return Some(false);
         }
@@ -297,6 +418,9 @@ fn outcome(p: &Value, h: Harness) -> Option<bool> {
             return None;
         }
         res = &res["output"];
+    }
+    if h == Harness::Codex {
+        return None;
     }
     let text = res.as_str()?;
     let c = re!(r"^(?:Chunk ID: [^\r\n]+\r?\n)?(?:Wall time: [^\r\n]+\r?\n)?Process exited with code (-?\d+)(?:\r?\n|$)")
@@ -389,48 +513,202 @@ fn proof_key(db: &StateDb, p: &Value, root: &Path) -> Option<String> {
     db.get(&k).ok()??;
     Some(format!("{k}.verify"))
 }
-fn check_roots(cmd: &str, p: &Value) -> BTreeSet<PathBuf> {
+fn check_root(cmd: &str, p: &Value) -> Option<PathBuf> {
+    let words = split_shell(cmd, true)?;
     let mut roots = BTreeSet::new();
-    if let Some(root) = gitguard::session_root(p) {
-        roots.insert(root);
-    }
-    if let Some(words) = split_shell(cmd, false) {
-        for word in words {
-            let candidate = if word.starts_with('/') {
-                Some(word.as_str())
-            } else {
-                word.split_once('=').map(|(_, v)| v).filter(|v| v.starts_with('/'))
-            };
-            if let Some(path) = candidate
-                && let Some(root) = gitguard::repo_for_path(Path::new(path))
+    let mut cwd = input(p)["workdir"]
+        .as_str()
+        .filter(|s| s.starts_with('/'))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ctx::cwd(p));
+    for segment in words.split(|s| s == "&&") {
+        if let [cd, dir] = segment
+            && cd == "cd"
+        {
+            cwd = cwd.join(ctx::expand_tilde(dir));
+            continue;
+        }
+        if !single(segment) {
+            continue;
+        }
+        let mut targets = BTreeSet::new();
+        for (idx, arg) in segment.iter().enumerate().skip(1) {
+            let (flag, path) = arg.split_once('=').unwrap_or((&segment[idx - 1], arg));
+            if path.starts_with('/')
+                || path.starts_with("../")
+                || path.starts_with("~/")
+                || path.contains("/../")
             {
-                roots.insert(root);
+                let root = gitguard::repo_for_path(&cwd.join(ctx::expand_tilde(path)))?;
+                // A cache, config or output directory does not identify the checked repo.
+                if flag.starts_with('-')
+                    && !matches!(
+                        flag,
+                        "-s" | "-C"
+                            | "--manifest-path"
+                            | "--cwd"
+                            | "--dir"
+                            | "--prefix"
+                            | "--start-directory"
+                    )
+                    && gitguard::repo_for_path(&cwd).as_ref() != Some(&root)
+                {
+                    return None;
+                }
+                targets.insert(root);
             }
         }
+        if targets.is_empty() {
+            targets.insert(gitguard::repo_for_path(&cwd)?);
+        }
+        roots.extend(targets);
     }
-    roots
+    (roots.len() == 1).then(|| roots.pop_first()).flatten()
+}
+
+fn kind(cmd: &str) -> &'static str {
+    let words = split_shell(cmd, true).unwrap_or_default();
+    let mut kind = "check";
+    for result in words.split(|s| s == "&&").filter_map(check_kind) {
+        if result == "test" {
+            return result;
+        }
+        kind = result;
+    }
+    kind
+}
+
+// Codex's unified exec hook supplies raw stdout without an authoritative exit code.
+// Wrap only direct, literal checks after the normal shell and privacy checks.
+pub fn codex_runner(p: &Value) -> Option<GuardAction> {
+    let ti = input(p);
+    let field = match (ti.get("command"), ti.get("cmd")) {
+        (Some(_), None) => "command",
+        (None, Some(_)) => "cmd",
+        _ => return None,
+    };
+    let cmd = ti[field].as_str()?;
+    if ctx::session_id(p) == "unknown" || ctx::env_var("NOPE_VERIFY_WRAP").as_deref() == Ok("0") {
+        return None;
+    }
+    // Code-mode helpers prefix checks with `export D=…; ` or put them on their own line.
+    // Wrap each literal check statement and leave the rest as written. Heredocs,
+    // substitutions and escapes can hide a separator, so those scripts stay unwrapped.
+    if ["<<", "`", "$(", "\\;", "\\\n"]
+        .iter()
+        .any(|s| cmd.contains(s))
+    {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let prefix = format!("{} verify ", shell_quote(exe.to_str()?));
+    let (mut rewritten, mut cds, mut wrapped) = (String::new(), String::new(), false);
+    for piece in cmd.split_inclusive([';', '\n']) {
+        let (stmt, sep) = piece.split_at(piece.len() - usize::from(piece.ends_with([';', '\n'])));
+        // A separator inside quotes leaves this piece unbalanced.
+        split_shell(stmt, false)?;
+        let body = stmt.trim();
+        let lead = stmt.len() - stmt.trim_start().len();
+        rewritten.push_str(&stmt[..lead]);
+        match wrap_check(body, &cds, p, &prefix) {
+            Some(w) => {
+                rewritten.push_str(&w);
+                wrapped = true
+            }
+            None => rewritten.push_str(body),
+        }
+        rewritten.push_str(&stmt[lead + body.len()..]);
+        rewritten.push_str(sep);
+        if re!(r"^cd\x20+[a-zA-Z0-9_@%+=:,./-]+$").is_match(body) {
+            cds.push_str(body);
+            cds.push_str(" && ");
+        }
+    }
+    if !wrapped {
+        return None;
+    }
+    let mut ti = ti.clone();
+    ti[field] = json!(rewritten);
+    Some(GuardAction::ModifyInput {
+        updated_input: ti,
+        context: None,
+    })
+}
+
+// One statement: literal checks joined by &&, with an optional cd, group, env prefix, redirect and head/tail.
+// An env prefix only sets the runner's environment, so the check's argv stays literal.
+fn wrap_check(stmt: &str, cds: &str, p: &Value, prefix: &str) -> Option<String> {
+    // Keep shell syntax outside the runner. Only literal words can occur inside
+    // quotes, so splitting the checks on && cannot split an argument.
+    let parts = re!(r#"(?x)^
+        (?P<cd>cd\x20+(?:[a-zA-Z0-9_@%+=:,./-]+|'[a-zA-Z0-9_@%+=:,./\x20-]+'|"[a-zA-Z0-9_@%+=:,./\x20-]+")\x20+&&\x20+)?
+        (?P<open>\()?
+        (?:[A-Za-z_][A-Za-z0-9_]*=[a-zA-Z0-9_@%+=:,./$-]*\x20+)*
+        (?P<checks>(?:[a-zA-Z0-9_@%+=:,./\x20-]|&&|'[a-zA-Z0-9_@%+=:,./\x20-]*'|"[a-zA-Z0-9_@%+=:,./\x20-]*")+)
+        (?P<close>\))?
+        (?:\x20+>\x20+[a-zA-Z0-9_@%+=:,./-]+)?
+        (?:\x20+2>&1)?
+        (?:\x20*\|\x20*(?:head|tail)(?:\x20+-(?:n\x20*)?[0-9]+)?)?$"#)
+    .captures(stmt)?;
+    let checks = parts.name("checks")?;
+    let cd = parts.name("cd").map_or("", |m| m.as_str());
+    if parts.name("open").is_some() != parts.name("close").is_some()
+        || !checks.as_str().split("&&").all(check_command)
+        || check_root(&format!("{cds}{cd}{}", checks.as_str()), p).is_none()
+    {
+        return None;
+    }
+    let mut rewritten = stmt[..checks.start()].to_owned();
+    for (i, check) in checks.as_str().split("&&").enumerate() {
+        if i != 0 {
+            rewritten.push_str("&&");
+        }
+        let start = check.len() - check.trim_start().len();
+        rewritten.push_str(&check[..start]);
+        rewritten.push_str(prefix);
+        rewritten.push_str(&check[start..]);
+    }
+    rewritten.push_str(&stmt[checks.end()..]);
+    Some(rewritten)
+}
+
+fn record(db: &StateDb, k: &str, s: &str, kind: &str) -> rusqlite::Result<()> {
+    let prior = db
+        .get(k)?
+        .and_then(|v| serde_json::from_str::<Value>(&v).ok())
+        .unwrap_or_default();
+    let tests = kind == "test" || prior["stamp"] == s && prior["tests"] == true;
+    db.set(
+        k,
+        &json!({"stamp":s,"kind":kind,"tests":tests}).to_string(),
+        BASELINE_TTL_SECS,
+    )
 }
 pub fn post_tool(p: &Value, h: Harness) -> GuardAction {
     let ti = input(p);
-    let cmd = ti["command"].as_str().or(ti["cmd"].as_str()).unwrap_or("");
-    if !check_command(cmd)
-        || h == Harness::Codex
-            && !matches!(
-                p["tool_name"].as_str(),
-                Some("Bash" | "exec_command" | "functions.exec_command")
-            )
+    let full = ti["command"].as_str().or(ti["cmd"].as_str()).unwrap_or("");
+    // A pipefail pipeline is judged by its check part; its exit code still comes from the whole command.
+    let Some(cmd) = (if check_command(full) {
+        Some(full)
+    } else {
+        // Codex reports no exit code for a pipeline its runner does not wrap, so leave its proof alone.
+        pipefail_check(full).filter(|_| h != Harness::Codex)
+    }) else {
+        return GuardAction::Allow;
+    };
+    if h == Harness::Codex
+        && !matches!(
+            p["tool_name"].as_str(),
+            Some("Bash" | "exec_command" | "functions.exec_command")
+        )
     {
         return GuardAction::Allow;
     }
-    let roots = check_roots(cmd, p);
-    if roots.is_empty() {
-        return GuardAction::Allow;
-    }
-    let Some(_lock) = gitguard::state_lock() else {
+    let Some(root) = check_root(cmd, p) else {
         ctx::log_decision(
             "verify",
             "unknown",
-            "state-lock",
+            "ambiguous-target",
             Some(p),
             Some(h.as_str()),
             None,
@@ -448,66 +726,54 @@ pub fn post_tool(p: &Value, h: Harness) -> GuardAction {
         );
         return GuardAction::Allow;
     };
-    let targets: Vec<(PathBuf, String)> = roots
-        .into_iter()
-        .filter_map(|root| proof_key(&db, p, &root).map(|k| (root, k)))
-        .collect();
-    if targets.is_empty() {
+    let Some(k) = proof_key(&db, p, &root) else {
         return GuardAction::Allow;
-    }
+    };
     let log = |out, tag| ctx::log_decision("verify", out, tag, Some(p), Some(h.as_str()), None);
     let passed = outcome(p, h);
+    let pending = (h == Harness::Agy && passed.is_none())
+        .then(|| pending(p))
+        .flatten();
+    // Codex ran this check through `nope verify`, which records or clears the proof itself.
+    // A PostToolUse without an exit code must not erase that fresh proof.
+    if passed.is_none() && h == Harness::Codex && codex_runner(p).is_some() {
+        return GuardAction::Allow;
+    }
+    // Dropping a proof needs no lock and must not wait for one.
+    if passed != Some(true) {
+        let _ = db.delete(&k);
+    }
     if passed == Some(false) {
-        for (_, k) in &targets {
-            let _ = db.delete(k);
-        }
         log("fail", "no-successful-check");
-    } else if passed == Some(true) {
-        let changes = gitguard::changes(&db, p);
-        let mut any_ok = false;
-        let mut any_write_err = false;
-        for (root, k) in &targets {
-            if let Some(s) = stamp(&changes, root) {
-                if db.set(k, &json!(s).to_string(), DEFAULT_TTL_SECS).is_ok() {
-                    any_ok = true;
-                } else {
-                    any_write_err = true;
-                }
+        return GuardAction::Allow;
+    } else if passed.is_none() && pending.is_none() {
+        log("unknown", "no-successful-check");
+        return GuardAction::Allow;
+    }
+    // Inspect the tree before locking; the lock only guards the proof read/modify/write.
+    let s = stamp(&gitguard::changes(&db, p), &root);
+    let Some(_lock) = gitguard::state_lock(p) else {
+        log("unknown", "state-lock");
+        return GuardAction::Allow;
+    };
+    if let Some(s) = s {
+        let kind = kind(cmd);
+        if let Some(mut meta) = pending {
+            meta["stamp"] = json!(s);
+            meta["kind"] = json!(kind);
+            if db.set(&k, &meta.to_string(), BASELINE_TTL_SECS).is_ok() {
+                log("allow", "pending-bg-check")
+            } else {
+                log("unknown", "proof-write-failed")
             }
-        }
-        if any_ok {
+        } else if record(&db, &k, &s, kind).is_ok() {
             super::post::clear_edit_streak(p);
-            log("allow", "successful-check")
-        } else if any_write_err {
-            log("unknown", "proof-write-failed")
+            log("allow", "successful-check");
         } else {
-            log("unknown", "no-tree-evidence")
-        }
-    } else if let Some(base_meta) = (h == Harness::Agy).then(|| pending(p)).flatten() {
-        let changes = gitguard::changes(&db, p);
-        let mut any_ok = false;
-        let mut any_write_err = false;
-        for (root, k) in &targets {
-            let _ = db.delete(k);
-            if let Some(s) = stamp(&changes, root) {
-                let mut meta = base_meta.clone();
-                meta["stamp"] = json!(s);
-                if db.set(k, &meta.to_string(), DEFAULT_TTL_SECS).is_ok() {
-                    any_ok = true;
-                } else {
-                    any_write_err = true;
-                }
-            }
-        }
-        if any_ok {
-            log("allow", "pending-bg-check")
-        } else if any_write_err {
             log("unknown", "proof-write-failed")
-        } else {
-            log("unknown", "no-successful-check")
         }
     } else {
-        log("unknown", "no-successful-check")
+        log("unknown", "no-tree-evidence")
     }
     GuardAction::Allow
 }
@@ -600,21 +866,32 @@ pub fn check_stop(p: &Value) -> GuardAction {
     if truth(&p["stop_hook_active"]) || truth(&p["stopHookActive"]) {
         return GuardAction::Allow;
     }
-    let Some(_lock) = gitguard::state_lock() else {
-        ctx::log_decision("verify", "unknown", "state-lock", Some(p), None, None);
-        return GuardAction::block(
-            "VERIFICATION CHECK: verification state lock timed out — confirm checks passed before stopping.",
-        );
+    let in_t3 = ctx::in_t3_code(p);
+    let uncertain = |msg: &str| {
+        if in_t3 {
+            GuardAction::Context(msg.to_owned())
+        } else {
+            GuardAction::block(msg)
+        }
     };
     let Some(db) = ctx::open_state_db() else {
         ctx::log_decision("verify", "unknown", "state-db", Some(p), None, None);
-        return GuardAction::block(
+        return uncertain(
             "VERIFICATION CHECK: verification state DB unavailable — confirm checks passed before stopping.",
         );
     };
+    // Inspect the tree before locking so a slow repo does not stall the session's other hooks.
     let c = gitguard::changes(&db, p);
+    let Some(_lock) = gitguard::state_lock(p) else {
+        ctx::log_decision("verify", "unknown", "state-lock", Some(p), None, None);
+        return uncertain(
+            "VERIFICATION CHECK: verification state lock timed out — confirm checks passed before stopping.",
+        );
+    };
     let mut edits = c.files.iter().filter(|p| code(p)).count();
     let mut verified = c.error.is_none();
+    let mut tested = true;
+    let mut kinds = BTreeSet::new();
     let claim = |k: &str| db.claim_once(k, DEFAULT_TTL_SECS).unwrap_or(false);
     let sid = ctx::session_id(p);
     let session = ctx::sha256_hex(&sid);
@@ -633,21 +910,45 @@ pub fn check_stop(p: &Value) -> GuardAction {
             verified = false;
             continue;
         };
-        if value.as_str() == Some(&s) {
+        let kind = value["kind"].as_str().unwrap_or("check");
+        if value["stamp"] != s {
+            verified = false;
             continue;
         }
-        if value["stamp"].as_str() == Some(&s) && bg_finished(&value) {
-            let _ = db.set(&k, &json!(s).to_string(), DEFAULT_TTL_SECS);
+        if value["task_id"].is_string() {
+            if !bg_finished(&value) {
+                verified = false;
+                continue;
+            }
+            let _ = record(&db, &k, &s, kind);
             ctx::log_decision("verify", "allow", "bg-check-verified", Some(p), None, None);
-        } else {
-            verified = false
         }
+        tested &= kind == "test" || value["tests"] == true;
+        kinds.insert(kind.to_owned());
     }
     let mut messages = Vec::new();
-    let in_t3 = ctx::in_t3_code();
+    if edits > 0 && verified {
+        let reason = if tested {
+            "tested-tree"
+        } else {
+            "checked-tree"
+        };
+        ctx::log_decision("verification-stop", "allow", reason, Some(p), None, None);
+        if !tested
+            && claim(&format!(
+                "check-only.{session}.{}",
+                ctx::sha256_hex(&json!(c.files).to_string())
+            ))
+        {
+            messages.push(format!(
+                "Checks passed ({}). No test result for the current changes.",
+                kinds.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
     if let Some(e) = c.error {
         if let Some(t) = ctx::transcript_path(p) {
-            edits = transcript_edits(&t)
+            edits = edits.max(transcript_edits(&t))
         }
         if e == "no-baseline"
             && edits < 3
@@ -666,7 +967,15 @@ pub fn check_stop(p: &Value) -> GuardAction {
             }
         }
     }
-    if edits >= 3 && !verified {
+    if edits > 0 && !verified {
+        ctx::log_decision(
+            "verification-stop",
+            "unknown",
+            "unverified-tree",
+            Some(p),
+            None,
+            None,
+        );
         let hashes = c
             .files
             .iter()
@@ -678,10 +987,21 @@ pub fn check_stop(p: &Value) -> GuardAction {
             ctx::sha256_hex(&json!(hashes).to_string())
         )) {
             let msg = format!(
-                "VERIFICATION CHECK: {edits} code file(s) changed, no passing check since. Run the smallest check bare, no |, > or ; (piped checks do not count), or say what is verified vs only reasoned; don't claim done from reading code."
+                "VERIFICATION CHECK: {edits} code file(s) changed, no passing check since. Run a direct check in the changed repository or report what remains unverified. A piped check counts only if you prefix it with `set -o pipefail;`."
             );
-            if in_t3 {
-                ctx::log_decision("verify", "nudge", "t3-stop-advisory", Some(p), None, None);
+            if in_t3 || edits < 3 {
+                ctx::log_decision(
+                    "verify",
+                    "nudge",
+                    if in_t3 {
+                        "t3-stop-advisory"
+                    } else {
+                        "small-edit-advisory"
+                    },
+                    Some(p),
+                    None,
+                    None,
+                );
                 messages.push(msg);
             } else if (0..2).any(|i| claim(&format!("verify-denies.{session}.{i}"))) {
                 ctx::log_decision(
@@ -730,15 +1050,15 @@ pub fn check_stop(p: &Value) -> GuardAction {
 }
 
 pub fn run_check(argv: &[String]) -> i32 {
-    let Some((program, args)) = argv.split_first().filter(|_| {
-        check_command(
-            &argv
-                .iter()
-                .map(|s| shell_quote(s))
-                .collect::<Vec<_>>()
-                .join(" "),
-        )
-    }) else {
+    let cmd = argv
+        .iter()
+        .map(|s| shell_quote(s))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let Some((program, args)) = argv
+        .split_first()
+        .filter(|_| single(argv) && check_command(&cmd))
+    else {
         eprintln!("verify: expected a recognized direct check command");
         return 2;
     };
@@ -747,18 +1067,30 @@ pub fn run_check(argv: &[String]) -> i32 {
         .filter(|s| !s.is_empty())
         .or_else(|| std::env::var("CODEX_THREAD_ID").ok());
     let p = json!({"session_id":sid,"cwd":std::env::current_dir().unwrap_or_else(|_|PathBuf::from("."))});
-    let root = sid.and_then(|_| gitguard::session_root(&p));
+    let root = sid.and_then(|_| check_root(&cmd, &p));
     let mut before = None;
+    let mut tested = false;
     if let Some(root) = &root
-        && let Some(_lock) = gitguard::state_lock()
         && let Some(db) = ctx::open_state_db()
         && let Some(k) = proof_key(&db, &p, root)
     {
+        // Inspect the tree before locking; without the lock no proof can be recorded.
+        let now = stamp(&gitguard::changes(&db, &p), root);
+        if let Some(_lock) = gitguard::state_lock(&p) {
+            before = now;
+            if let Some(prev) = db
+                .get(&k)
+                .ok()
+                .flatten()
+                .and_then(|v| serde_json::from_str::<Value>(&v).ok())
+            {
+                tested = prev["tests"] == true && prev["stamp"].as_str() == before.as_deref();
+            }
+        }
         if db.delete(&k).is_err() {
             eprintln!("verify: could not clear earlier check proof");
             return 2;
         }
-        before = stamp(&gitguard::changes(&db, &p), root);
     }
     let status = match Command::new(program).args(args).status() {
         Ok(s) => s,
@@ -768,7 +1100,6 @@ pub fn run_check(argv: &[String]) -> i32 {
         }
     };
     if let Some(root) = root
-        && let Some(_lock) = gitguard::state_lock()
         && let Some(db) = ctx::open_state_db()
         && let Some(k) = proof_key(&db, &p, &root)
     {
@@ -776,19 +1107,40 @@ pub fn run_check(argv: &[String]) -> i32 {
             let _ = db.delete(&k);
         } else if let Some(s) = before
             && Some(&s) == stamp(&gitguard::changes(&db, &p), &root).as_ref()
-            && db.set(&k, &json!(s).to_string(), DEFAULT_TTL_SECS).is_ok()
+            && let Some(_lock) = gitguard::state_lock(&p)
+            && record(&db, &k, &s, if tested { "test" } else { kind(&cmd) }).is_ok()
         {
+            super::post::clear_edit_streak(&p);
             ctx::log_decision(
                 "verify",
                 "allow",
                 "runner-successful-check",
                 Some(&p),
-                None,
+                Some("codex"),
                 None,
             );
             return 0;
         }
     }
-    ctx::log_decision("verify", "unknown", "runner-no-proof", Some(&p), None, None);
+    if status.success() {
+        ctx::log_decision(
+            "verify",
+            "unknown",
+            "runner-no-proof",
+            Some(&p),
+            Some("codex"),
+            None,
+        );
+        eprintln!("nope: check passed without matching session and unchanged tree");
+    } else {
+        ctx::log_decision(
+            "verify",
+            "fail",
+            "no-successful-check",
+            Some(&p),
+            Some("codex"),
+            None,
+        );
+    }
     status.code().unwrap_or(1)
 }

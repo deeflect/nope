@@ -17,6 +17,8 @@ One compiled Rust binary sits between the request and the tool. A guard can deci
 | Privacy bouncer | An outbound argument contains a token, private key, configured literal, or an email in a User-Agent. | A reason such as `Privacy guard: token`. Eligible Claude read-only calls can continue with sensitive fields redacted. |
 | Split secrets and obfuscation | Shell parsing reveals a credential assembled from fragments or a destructive command inside a wrapper. | “Credential assembled from quotes or variables.” |
 | Destructive shell | A force-push, hard reset, or recursive force delete outside the project. | “Force push rewrites remote history.” The shell guard accepts a trailing `# nope-ok` for an intentional operation. |
+| Dirty deploys | A production deploy (`cf deploy`, `wrangler deploy`, `wrangler pages deploy` to the main branch, `vercel --prod`, an npm/pnpm/yarn/bun `*deploy*` script, a `deploy*.sh`/`rollout*.sh` script, `mini-agent install`, `os eco sync`) would ship a folder with uncommitted or untracked files, or one outside Git. Dry runs, previews, listings, rollbacks and tails pass. | The first five uncommitted paths and a count, and “commit it on a branch, or deploy from a clean worktree of the release branch.” `# nope-ok` overrides once and is logged as `dirty-deploy-override`. |
+| Skill installs | `skills add`/`update` through any package runner, `gh skill install`, a `claude`/`codex`/`agy`/`gemini` plugin or skill install, Codex's `install-skill-from-github.py`, or `git clone` into a skills folder. Listing, searching and removing pass. | “Installing or updating agent skills and plugins is the user's call.” `# nope-ok` does not override it. |
 | Large reads | A text file over 100 KB is requested whole, or with a range over 500 lines. | The filename, size, and estimated token cost. Search for the symbol or request a slice of up to 500 lines. |
 | Git safety | Edits need a baseline, a commit carries a Claude/Anthropic trailer, or a configured alternate identity mismatches. | Eligible unversioned projects get a Git repo and a baseline commit before edits. Trailer and identity refusals name the exact correction. |
 | Stop verification | Code changed after the last passing check. | “Run the smallest check bare.” The gate looks for a completed check against the current changes. |
@@ -97,6 +99,7 @@ Add exact strings to `~/.nope/privacy/config.json` to recognize private identifi
 | `NOPE_MEMORY_HINT` | Text to include at session start. Unset it to omit the reminder. |
 | `NOPE_DESIGN_REQUIRED_TERMS` | Comma-separated, case-insensitive regular expressions. An Antigravity design delegate's brief must match each configured expression. |
 | `NOPE_AGY_NOTIFY` | Optional executable that receives Antigravity notification events. |
+| `NOPE_OFFLOAD_ROOT` | Optional scratch/offload root directory where `review-*` and nested `scratch/*` subdirs (excluding `t3/`) may be cleaned by agents. |
 
 ## Architecture
 

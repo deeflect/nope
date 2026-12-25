@@ -4,8 +4,8 @@ use super::{
 };
 use crate::core::{
     ctx,
-    event::GuardAction,
-    state::{DEFAULT_TTL_SECS, StateDb},
+    event::{GuardAction, Harness},
+    state::{BASELINE_TTL_SECS, StateDb},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,14 +22,14 @@ use std::{
 };
 
 pub(super) fn alt_git_email() -> Option<String> {
-    std::env::var("NOPE_ALT_GIT_EMAIL")
+    ctx::env_var("NOPE_ALT_GIT_EMAIL")
         .ok()
         .filter(|s| !s.trim().is_empty())
 }
 
 pub(super) fn matches_alt_git_path(p: &Path) -> bool {
     let path = p.to_string_lossy().to_lowercase();
-    let patterns = std::env::var("NOPE_ALT_GIT_PATHS")
+    let patterns = ctx::env_var("NOPE_ALT_GIT_PATHS")
         .unwrap_or_default()
         .to_lowercase();
     patterns
@@ -216,20 +216,37 @@ pub(super) fn session_root(payload: &Value) -> Option<PathBuf> {
 
 // Coordinate baseline creation and proof read/modify/write across hook processes.
 // Bounded non-blocking flock avoids stalling all tool calls if another hook hangs.
-pub(super) fn state_lock() -> Option<fs::File> {
-    let f = fs::File::open(ctx::state_dir()).ok()?;
+pub(super) fn state_lock(p: &Value) -> Option<fs::File> {
+    // All roots of a session share one baseline index. Bound the number of lock files.
+    let dir = ctx::state_dir().join("locks");
+    fs::create_dir_all(&dir).ok()?;
+    let bucket = &ctx::sha256_hex(&ctx::session_id(p))[..2];
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(bucket))
+        .ok()?;
     let deadline = Instant::now() + Duration::from_millis(500);
     loop {
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
             return Some(f);
         }
         if Instant::now() >= deadline {
+            let mut args = std::env::args_os().skip(1);
+            let harness = match args.next().as_deref().and_then(|s| s.to_str()) {
+                Some("hook") => args
+                    .next()
+                    .as_deref()
+                    .and_then(|s| Harness::parse(s.to_str()?)),
+                Some("verify") => Some(Harness::Codex),
+                _ => None,
+            };
             ctx::log_decision(
                 "gitguard",
                 "unknown",
                 "state-lock-timeout",
-                None,
-                None,
+                Some(p),
+                harness.map(Harness::as_str),
                 None,
             );
             return None;
@@ -348,7 +365,9 @@ fn file_state(root: &Path) -> io::Result<Files> {
     let mut files = Files::new();
     let mut record_path = |raw: &[u8]| {
         let p = git_path(raw);
-        files.insert(path_key(p), hash_file(&root.join(p)).unwrap_or(None));
+        if !generated(&p.to_string_lossy()) {
+            files.insert(path_key(p), hash_file(&root.join(p)).unwrap_or(None));
+        }
     };
     while let Some(record) = records.next() {
         record_path(
@@ -371,36 +390,41 @@ fn head(root: &Path) -> Option<String> {
 }
 #[derive(Deserialize, Serialize)]
 struct Baseline {
-    root: PathBuf,
+    #[serde(default)]
+    v: u8,
     head: Option<String>,
     files: Files,
-    backups: BTreeMap<String, String>,
 }
 fn capture(p: &Value, root: &Path) -> io::Result<()> {
     if !allowed(root) || ctx::session_id(p) == "unknown" {
         return Ok(());
     }
-    let _lock = state_lock().ok_or_else(|| io::Error::other("state lock"))?;
     let db = ctx::open_state_db().ok_or_else(|| io::Error::other("state db"))?;
     let k = key(p, root);
     if db.get(&k).map_err(io::Error::other)?.is_some() {
         return Ok(());
     }
+    // Inspect the tree before locking: git status and hashing can take seconds on a large
+    // dirty repo, and the lock is shared by every hook in the session. The re-check under
+    // the lock still lets only the first capture write the baseline.
     let baseline = Baseline {
-        root: root.to_owned(),
+        v: 2,
         files: file_state(root)?,
         head: head(root),
-        backups: BTreeMap::new(),
     };
+    let _lock = state_lock(p).ok_or_else(|| io::Error::other("state lock"))?;
+    if db.get(&k).map_err(io::Error::other)?.is_some() {
+        return Ok(());
+    }
     let mut roots = saved_roots(&db, p)?;
     roots.insert(root.into());
     db.set(
         &roots_key(p),
         &serde_json::to_string(&roots)?,
-        DEFAULT_TTL_SECS,
+        BASELINE_TTL_SECS,
     )
     .map_err(io::Error::other)?;
-    db.set(&k, &serde_json::to_string(&baseline)?, DEFAULT_TTL_SECS)
+    db.set(&k, &serde_json::to_string(&baseline)?, BASELINE_TTL_SECS)
         .map_err(io::Error::other)?;
     ctx::log_decision(
         "gitguard",
@@ -446,12 +470,24 @@ fn changes_in(root: &Path, b: &Baseline) -> io::Result<BTreeSet<PathBuf>> {
     let now = head(root);
     let moved = now != b.head;
     let mut changes = BTreeSet::new();
-    for path in b.files.keys().chain(after.keys()) {
-        if !generated(&key_path(path).to_string_lossy())
-            && b.files.get(path) != after.get(path)
-            && (!moved || after.contains_key(path))
-        {
+    for (path, hash) in &after {
+        if b.files.get(path) != Some(hash) {
             changes.insert(root.join(key_path(path)));
+        }
+    }
+    if !moved {
+        for (path, hash) in &b.files {
+            if after.contains_key(path) {
+                continue;
+            }
+            let path = key_path(path);
+            // Older snapshots may also list clean tracked files.
+            if b.v < 2
+                && (generated(&path.to_string_lossy()) || hash_file(&root.join(&path))? == *hash)
+            {
+                continue;
+            }
+            changes.insert(root.join(path));
         }
     }
     if moved {
@@ -581,7 +617,7 @@ fn init(root: &Path, p: &Value) -> io::Result<GuardAction> {
     if let Some(email) = alt_git_email()
         && matches_alt_git_path(root)
     {
-        if let Ok(name) = std::env::var("NOPE_ALT_GIT_NAME")
+        if let Ok(name) = ctx::env_var("NOPE_ALT_GIT_NAME")
             && !name.trim().is_empty()
         {
             checked(root, &["config", "--local", "user.name", &name], 15)?;

@@ -23,9 +23,16 @@ const WRITER_ROLES: &[&str] = &["coder", "frontend", "simple"];
 const TIERGUARD_ROLES: &[&str] = &["coder", "frontend", "reviewer", "simple"];
 const CONTRACT_ROLES: &[&str] = &["coder", "frontend"];
 const NANO_MODELS: &[&str] = &["flash", "flash_lite", "haiku"];
+const READ_ONLY_ROLES: &[&str] = &[
+    "research", "review", "scout", "explor", "audit", "inspect", "analy", "verif", "plan",
+];
 static BOUNDARY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(do\s+not\s+touch|don't\s+touch|must\s+not\s+(edit|modify|touch)|off[- ]limits|hands[- ]off|forbidden\s+(files?|paths?))\s*:").unwrap()
 });
+static OWNED_FILES_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)^[ \t]*owned files[ \t]*\((?:only edit these files|edit only these)(?:;[ \t]*do not touch any other files?[!.]?)?\):[ \t]*\r?\n[ \t]*[-*][ \t]+\S").unwrap()
+});
+const WRITER_HINT: &str = r#"One writer per checkout. In T3 use delegate_task with isolation:"worktree" per parallel writer. Otherwise serialize edits or use native Workspace="branch"."#;
 const SELF_FOOTER: &str = "\n\n## Contract (auto-appended by nope)\n- Stay inside the files and scope named above. Do not touch adjacent code.\n- Run the smallest real check for what you changed before finishing.\n- Reply in <=150 words using only these sections:\n  - **Changed**: `file:line` — 1-line reason per file\n  - **Verified**: exact command -> pass/fail\n  - **Reasoned-only**: anything not actually executed\n  - **Blockers / Next**: empty if clean";
 
 fn allow() -> Value {
@@ -36,7 +43,7 @@ fn deny(reason: impl AsRef<str>) -> Value {
 }
 fn model_denial(tool: &str) -> Value {
     deny(format!(
-        "BLOCKED by nope (model pin): {tool} cannot reliably enforce a worker model on this installation. Run the delegated packet with agy --model <exact catalog slug> -p '<packet>' --output-format json from the intended workspace without --agent (custom agents draw ~4x quota; put role rules in the prompt and pass --sandbox if read-only). Report an unavailable model without substituting. Inside T3 Code, use delegate_task with antigravity / gemini-4-hydrogen (medium); outside T3 use gemini-4-hydrogen-medium."
+        "BLOCKED by nope (model pin): {tool} cannot reliably enforce a worker model on this installation. Run the delegated packet with agy --model <exact catalog slug> -p '<packet>' --output-format json from the intended workspace without --agent (custom agents draw ~4x quota; put role rules in the prompt and pass --sandbox if read-only). Report an unavailable model without substituting. Inside T3 Code, use delegate_task with antigravity / gemini-helium (medium); outside T3 use gemini-helium-medium."
     ))
 }
 fn custom_denial(tool: &str, role: &str) -> Value {
@@ -123,7 +130,7 @@ fn reserve_writer(p: &Value, role: &str) -> rusqlite::Result<Value> {
         let data: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
         let previous = data["role"].as_str().unwrap_or("writer");
         deny(format!(
-            "BLOCKED by nope (worktreeguard): writer subagent '{previous}' is already active in {display_cwd}. Pass Workspace='branch' or 'share' on invoke_subagent for isolated worktree execution, or wait for the first writer to finish."
+            "BLOCKED by nope (worktreeguard): {WRITER_HINT} Active role '{previous}' in {display_cwd}."
         ))
     } else {
         let data = json!({"role":role,"stepIdx":p["stepIdx"]}).to_string();
@@ -135,20 +142,92 @@ fn reserve_writer(p: &Value, role: &str) -> rusqlite::Result<Value> {
     Ok(out)
 }
 
-fn clear_writer(p: &Value, only_step: bool) {
+// invoke_subagent returns when the child starts. Bind the reservation to that child
+// so an unrelated worker ending in the same parent cannot release it.
+fn writer_result(p: &Value, name: &str, args: &Value) {
     let Some(holder) = p["conversationId"].as_str().filter(|s| !s.is_empty()) else {
         return;
     };
-    if only_step {
-        if !p["stepIdx"].is_null()
+    let result = &p["result"];
+    let output = result
+        .as_str()
+        .or_else(|| result["output"].as_str())
+        .unwrap_or("")
+        .trim();
+    if name == "manage_subagents" {
+        if !truthy(&p["error"])
+            && string(args, &["Action"]) == "kill"
+            && let Some(ids) = decoded(&args["ConversationIds"]).as_array()
+            && !ids.is_empty()
+            && output.starts_with(&format!("Successfully killed {} subagent(s)", ids.len()))
             && let Ok(conn) = writer_conn()
         {
-            let _ = conn.execute("DELETE FROM writers WHERE scope='agy' AND holder_id=?1 AND json_extract(data,'$.stepIdx') = json_extract(?2,'$')",
-                params![holder,p["stepIdx"].to_string()]);
+            let _ = conn.execute(
+                "DELETE FROM writers WHERE scope='agy' AND holder_id=?1
+                 AND json_extract(data,'$.child') IN (SELECT value FROM json_each(?2))",
+                params![holder, json!(ids).to_string()],
+            );
         }
-    } else if let Some(db) = ctx::open_state_db() {
-        let _ = db.delete_writers_by_holder("agy", holder);
+        return;
     }
+    if p["stepIdx"].is_null() {
+        return;
+    }
+    let step = p["stepIdx"].to_string();
+    if truthy(&p["error"]) {
+        if let Ok(conn) = writer_conn() {
+            let _ = conn.execute("DELETE FROM writers WHERE scope='agy' AND holder_id=?1 AND json_extract(data,'$.stepIdx') = json_extract(?2,'$')",
+                params![holder, step]);
+        }
+        return;
+    }
+    let body = output
+        .strip_prefix("Created the following subagent:")
+        .unwrap_or(output);
+    let mut json = serde_json::Deserializer::from_str(body).into_iter::<Value>();
+    let parsed = json.next().and_then(Result::ok);
+    let child = parsed.as_ref().unwrap_or(result)["conversationId"].as_str();
+    if let Some(child) = child.filter(|s| !s.is_empty() && *s != holder)
+        && let Ok(conn) = writer_conn()
+    {
+        let _ = conn.execute(
+            "UPDATE writers SET data=json_set(data,'$.child',?3) WHERE scope='agy'
+             AND holder_id=?1 AND json_extract(data,'$.stepIdx')=json_extract(?2,'$')",
+            params![holder, step, child],
+        );
+    }
+}
+
+fn clear_idle_writer(p: &Value) {
+    if let Some(id) = p["conversationId"].as_str().filter(|s| !s.is_empty())
+        && let Ok(conn) = writer_conn()
+    {
+        let _ = conn.execute(
+            "DELETE FROM writers WHERE scope='agy' AND (holder_id=?1 OR
+             (json_extract(data,'$.child')=?1 AND ?2 AND (?3 IS NULL OR holder_id=?3)))",
+            params![
+                id,
+                p["continuationActive"] != true,
+                p["rootConversationId"].as_str()
+            ],
+        );
+    }
+}
+
+// `self` Role is free text: anything named and not clearly read-only edits files.
+fn self_role(role: &str) -> &'static str {
+    let role = role.trim().to_lowercase();
+    TIERGUARD_ROLES
+        .iter()
+        .copied()
+        .find(|r| role.contains(r))
+        .unwrap_or(
+            if role.is_empty() || READ_ONLY_ROLES.iter().any(|r| role.contains(r)) {
+                "self"
+            } else {
+                "coder"
+            },
+        )
 }
 
 fn subagent(args: &Value, writer: &mut Option<String>) -> Value {
@@ -156,7 +235,6 @@ fn subagent(args: &Value, writer: &mut Option<String>) -> Value {
         return allow();
     }
     let kind = string(args, &["TypeName", "type"]).trim().to_lowercase();
-    let role = string(args, &["Role"]).trim().to_lowercase();
     let prompt = string(args, &["Prompt", "prompt"]);
     let model = string(args, &["Model", "model"]).trim().to_lowercase();
     let ws = string(args, &["Workspace", "workspace"])
@@ -170,11 +248,7 @@ fn subagent(args: &Value, writer: &mut Option<String>) -> Value {
         return custom_denial("invoke_subagent", &kind);
     }
     let role = if kind == "self" {
-        TIERGUARD_ROLES
-            .iter()
-            .copied()
-            .find(|r| role.contains(r))
-            .unwrap_or("self")
+        self_role(&string(args, &["Role"]))
     } else {
         &kind
     };
@@ -183,9 +257,13 @@ fn subagent(args: &Value, writer: &mut Option<String>) -> Value {
             "BLOCKED by nope (tierguard): Model='{model}' on subagent '{role}'. Flash/mini models in multi-step edit or review loops cause correction spirals. Keep the requested model and ask before changing the work or model. The tier-policy override is 'nope-ok' in Prompt. After an authorized override, use the exact-model `agy --model <exact catalog slug> -p '<packet>'` route without --agent."
         ));
     }
-    if !override_ok && CONTRACT_ROLES.contains(&role) && !BOUNDARY_RE.is_match(&prompt) {
+    if !override_ok
+        && CONTRACT_ROLES.contains(&role)
+        && !BOUNDARY_RE.is_match(&prompt)
+        && !OWNED_FILES_RE.is_match(&prompt)
+    {
         return deny(format!(
-            "BLOCKED by nope (contract): writer subagent ('{role}') packet is missing a 'Do not touch: <paths>' boundary line. Name the files/dirs off-limits to this worker (or 'Do not touch: none' if isolated), or include 'nope-ok'."
+            "BLOCKED by nope (contract): add 'Do not touch: <paths>' to the {role} Prompt. {WRITER_HINT}"
         ));
     }
     if !matches!(model.as_str(), "" | "inherit") {
@@ -196,7 +274,9 @@ fn subagent(args: &Value, writer: &mut Option<String>) -> Value {
     }
     if WRITER_ROLES.contains(&role) && !matches!(ws.as_str(), "branch" | "share") {
         if writer.is_some() {
-            return deny("BLOCKED by nope (worktreeguard): batch has multiple unisolated writers.");
+            return deny(format!(
+                "BLOCKED by nope (worktreeguard): batch has multiple unisolated writers. {WRITER_HINT}"
+            ));
         }
         *writer = Some(role.to_owned());
     }
@@ -219,11 +299,11 @@ fn launch(p: &Value, args: &Value) -> Value {
             }
             let kind = string(&item, &["TypeName", "type"]).to_lowercase();
             let role = if kind == "self" {
-                string(&item, &["Role"]).to_lowercase()
+                self_role(&string(&item, &["Role"]))
             } else {
-                kind
+                &kind
             };
-            if WRITER_ROLES.iter().any(|r| role.contains(r))
+            if WRITER_ROLES.contains(&role)
                 && !matches!(
                     string(&item, &["Workspace"]).to_lowercase().as_str(),
                     "branch" | "share"
@@ -233,7 +313,9 @@ fn launch(p: &Value, args: &Value) -> Value {
             }
         }
         if batch_writers > 1 {
-            return deny("BLOCKED by nope (worktreeguard): batch has multiple unisolated writers.");
+            return deny(format!(
+                "BLOCKED by nope (worktreeguard): batch has multiple unisolated writers. {WRITER_HINT}"
+            ));
         }
         allow()
     } else {
@@ -729,7 +811,7 @@ fn pre(p: Value, name: &str, args: &Value) -> Value {
             let (mut reason, evidence) = quota::evaluate_delegate(&p, Harness::Agy);
             if reason.is_none()
                 && string(&packet, &["role"]) == "design"
-                && let Ok(terms) = std::env::var("NOPE_DESIGN_REQUIRED_TERMS")
+                && let Ok(terms) = ctx::env_var("NOPE_DESIGN_REQUIRED_TERMS")
             {
                 let task = string(&packet, &["task"]);
                 for term in terms
@@ -816,6 +898,50 @@ fn advisory(p: &Value, message: Option<&str>) -> rusqlite::Result<Option<String>
     Ok(previous)
 }
 
+// Use Traka's last indexed sample only at a user boundary. Missing telemetry is harmless.
+fn context_hint(p: &Value) -> Option<GuardAction> {
+    let sid = p["conversationId"].as_str().filter(|s| !s.is_empty())?;
+    let path = ctx::home_dir().join(".local/share/traka/trace.db");
+    let trace =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
+    trace
+        .busy_timeout(std::time::Duration::from_millis(10))
+        .ok()?;
+    let tokens = large_context(&trace, sid)?;
+    if !ctx::open_state_db()?
+        .claim_once(
+            &format!("context-hint.{}", ctx::sha256_hex(sid)),
+            DEFAULT_TTL_SECS,
+        )
+        .ok()?
+    {
+        return None;
+    }
+    ctx::log_decision(
+        "context",
+        "nudge",
+        "phase-handoff",
+        Some(p),
+        Some("agy"),
+        None,
+    );
+    Some(GuardAction::Context(format!(
+        "Last indexed context ~{}k. At the next completed milestone, save decisions, changed paths, checks and next action for handoff. Continue active debugging.",
+        tokens / 1000
+    )))
+}
+fn large_context(trace: &rusqlite::Connection, sid: &str) -> Option<i64> {
+    let tokens: i64 = trace
+        .query_row(
+            "SELECT prompt_tok_est FROM turns WHERE session_id=?1 ORDER BY seq DESC LIMIT 1",
+            [format!("agy:{sid}")],
+            |r| r.get(0),
+        )
+        .ok()?;
+    (tokens >= 300_000).then_some(tokens)
+}
+
 fn dispatch(ev: HookEvent, p: Value) -> Value {
     match ev {
         HookEvent::SessionStart => {
@@ -830,10 +956,20 @@ fn dispatch(ev: HookEvent, p: Value) -> Value {
             let trip = quota::trip_hook(&p);
             if !ctx::is_headless() {
                 actions.push(trip);
-                if p["invocationNum"].as_i64().unwrap_or(0) <= 1 {
+                let call = p["invocationNum"].as_i64().unwrap_or(0);
+                if call <= 1 {
                     actions.push(prompt::check_kick(&p));
+                    actions.extend(context_hint(&p));
                 }
-                actions.extend([prompt::check_dump(&p), prompt::check_tail(&p)]);
+                // PreInvocation fires before every model call; invocationNum is 0 at the
+                // start of the turn, so prompt checks see each user message once.
+                if call == 0 {
+                    actions.extend([
+                        prompt::check_dump(&p),
+                        prompt::check_tail(&p),
+                        prompt::check_translate(&p, Harness::Agy),
+                    ]);
+                }
             }
             inject(chunks(actions))
         }
@@ -844,8 +980,8 @@ fn dispatch(ev: HookEvent, p: Value) -> Value {
                 return pre(p, &name, &args);
             }
             let error = &p["error"];
-            if name == "invoke_subagent" && truthy(error) {
-                clear_writer(&p, true);
+            if matches!(name.as_str(), "invoke_subagent" | "manage_subagents") {
+                writer_result(&p, &name, &args);
             }
             let post_payload = if name == "run_command" {
                 command_payload(p.clone(), &name, &args)
@@ -890,7 +1026,7 @@ fn dispatch(ev: HookEvent, p: Value) -> Value {
         HookEvent::Stop => {
             notify("stop");
             if p["fullyIdle"] == true {
-                clear_writer(&p, false);
+                clear_idle_writer(&p);
             }
             if p["continuationActive"] != true
                 && matches!(
@@ -927,4 +1063,23 @@ pub fn run(ev: HookEvent, _extra_args: &[String]) -> u8 {
     };
     println!("{out}");
     0
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    #[test]
+    fn only_large_traka_samples_trigger_a_handoff() {
+        let trace = rusqlite::Connection::open_in_memory().unwrap();
+        trace
+            .execute_batch(
+                "CREATE TABLE turns(session_id TEXT, seq INTEGER, prompt_tok_est INTEGER);
+            INSERT INTO turns VALUES ('agy:a',1,300001),('agy:a',2,250000),('agy:b',1,300000)",
+            )
+            .unwrap();
+        assert_eq!(large_context(&trace, "a"), None);
+        assert_eq!(large_context(&trace, "other"), None);
+        assert_eq!(large_context(&trace, "b"), Some(300000));
+    }
 }

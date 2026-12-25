@@ -166,6 +166,52 @@ fn shell_guards_translate_native_commands_and_deliver_block_on_the_right_stream(
     }
 }
 #[test]
+fn dirty_deploys_are_denied_the_same_way_in_every_adapter() {
+    let f = Fixture::new();
+    let repo = git_repo(&f);
+    for (edit, blocked) in [(None, false), (Some("fn edited() {}"), true)] {
+        if let Some(body) = edit {
+            write(&repo.join("source0.rs"), body);
+        }
+        for cmd in ["cf deploy", "npm run cf:deploy"] {
+            for (h, name, key) in [
+                ("claude", "Bash", "command"),
+                ("codex", "exec_command", "cmd"),
+            ] {
+                let out = f.event(
+                    h,
+                    "pre-tool-use",
+                    json!({"tool_name":name,"cwd":repo,"tool_input":{key:cmd}}),
+                );
+                assert_eq!(
+                    out.status.code(),
+                    Some(if blocked { 2 } else { 0 }),
+                    "{h} {cmd}"
+                );
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(err.contains("source0.rs"), blocked, "{h} {cmd}: {err}");
+            }
+            let agy = f.agy("run_command", json!({"CommandLine":cmd,"Cwd":repo}));
+            let cursor =
+                out_json(f.event("cursor", "before-shell", json!({"command":cmd,"cwd":repo})));
+            let cursor_pre = out_json(f.event(
+                "cursor",
+                "pre-tool-use",
+                json!({"tool_name":"Shell","tool_input":{"command":cmd,"working_directory":repo}}),
+            ));
+            let decision = if blocked { "deny" } else { "allow" };
+            assert_eq!(agy["decision"], decision, "{cmd}");
+            assert_eq!(cursor["permission"], decision, "{cmd}");
+            assert_eq!(cursor_pre, cursor, "{cmd}");
+            if blocked {
+                assert_eq!(cursor["agent_message"], agy["reason"]);
+            }
+        }
+    }
+    let log = fs::read_to_string(f.path("state/decisions.jsonl")).unwrap();
+    assert!(log.contains("\"dirty-deploy\""));
+}
+#[test]
 fn reads_normalize_agy_ranges_and_cursor_paths() {
     let f = Fixture::new();
     let path = f.path("large.txt");
@@ -362,6 +408,84 @@ fn agy_builtin_role_model_boundaries_and_footer() {
         "allow"
     );
 }
+#[test]
+fn agy_owned_file_lists_require_an_explicit_limit_and_paths() {
+    let f = Fixture::new();
+    for (prompt, decision) in [
+        (
+            "OWNED FILES (ONLY edit these files; Do not touch any other file!):\n- `src/main.rs`",
+            "allow",
+        ),
+        (
+            "OWNED FILES (ONLY edit these files; Do not touch any other file!):",
+            "deny",
+        ),
+        ("OWNED FILES:\n- src/main.rs", "deny"),
+        ("Do not touch any other file!", "deny"),
+    ] {
+        let reply = f.agy(
+            "invoke_subagent",
+            json!({"TypeName":"self","Role":"Core Coder","Prompt":prompt,"Workspace":"branch"}),
+        );
+        assert_eq!(reply["decision"], decision, "{prompt}");
+    }
+}
+
+#[test]
+fn agy_detached_writer_releases_only_on_its_own_idle_or_confirmed_kill() {
+    for kill in [false, true] {
+        let f = Fixture::new();
+        let writer = json!({"TypeName":"self","Role":"coder","Prompt":"Edit a. Do not touch: b"});
+        assert_eq!(
+            f.agy("invoke_subagent", writer.clone())["decision"],
+            "allow"
+        );
+        let post = |name: &str, args: Value, result: &str, step: i32| {
+            out_json(f.event("agy","post-tool-use",json!({"conversationId":"a","stepIdx":step,"toolCall":{"name":name,"args":args},"result":result})))
+        };
+        let stop = |id: &str, idle: bool| {
+            out_json(f.event("agy", "stop", json!({"conversationId":id,"rootConversationId":"a","fullyIdle":idle,"terminationReason":"CANCELLED"})))
+        };
+        let started = "Created the following subagent:\n{\n  \"conversationId\":  \"child\"\n}\nThe subagent will send you a message.";
+        post("invoke_subagent", writer.clone(), started, 1);
+        post(
+            "invoke_subagent",
+            json!({"TypeName":"research"}),
+            r#"{"conversationId":"other"}"#,
+            2,
+        );
+        stop("other", true);
+        stop("child", false);
+        let killed = "Successfully killed 1 subagent(s) and their descendants.";
+        post(
+            "manage_subagents",
+            json!({"Action":"kill","ConversationIds":["other"]}),
+            killed,
+            3,
+        );
+        post(
+            "manage_subagents",
+            json!({"Action":"kill","ConversationIds":["child"]}),
+            "Failed",
+            4,
+        );
+        let busy = f.agy("invoke_subagent", writer.clone());
+        assert_eq!(busy["decision"], "deny");
+        assert!(busy["reason"].as_str().unwrap().contains("delegate_task"));
+        if kill {
+            post(
+                "manage_subagents",
+                json!({"Action":"kill","ConversationIds":["child"]}),
+                killed,
+                5,
+            );
+        } else {
+            stop("child", true);
+        }
+        assert_eq!(f.agy("invoke_subagent", writer)["decision"], "allow");
+    }
+}
+
 #[test]
 fn agy_batch_validation_precedes_reservation_and_cleanup_matches_owner_and_step() {
     let f = Fixture::new();
@@ -784,8 +908,7 @@ fn session_context_combines_project_memory_and_cursor_rules_in_native_envelopes(
 #[test]
 fn agy_posttool_delegate_failure_sets_account_cooldown() {
     let f = Fixture::new();
-    let packet =
-        json!({"task":"review","target":{"providerInstanceId":"cursor","model":"claude-opus-5-5"}});
+    let packet = json!({"task":"review","target":{"driverKind":"cursor","providerInstanceId":"cursor-secondary","model":"claude-opus-5-5"}});
     let args = json!({"name":"delegate_task","arguments":packet.to_string()});
     assert_eq!(
         f.agy("mcp_t3-code_tool_call", args.clone())["decision"],
@@ -795,7 +918,11 @@ fn agy_posttool_delegate_failure_sets_account_cooldown() {
     assert_eq!(out_json(f.event("agy", "post-tool-use", p)), json!({}));
     let cooldown: Value =
         serde_json::from_slice(&fs::read(f.path("state/quota-cooldowns.json")).unwrap()).unwrap();
-    assert!(cooldown["cursor:main:claude-opus"]["resets_at"].is_number());
+    let key = format!(
+        "cursor:{}:claude-opus",
+        &nope::core::ctx::sha256_hex("cursor-secondary")[..12]
+    );
+    assert!(cooldown[key]["resets_at"].is_number());
     assert_eq!(f.agy("mcp_t3-code_tool_call", args)["decision"], "deny");
     let mut overridden = packet;
     overridden["task"] = json!("review nope-ok");
@@ -951,7 +1078,7 @@ fn prompt_events_emit_one_message_in_each_native_schema() {
         ("agy", "pre-invocation"),
     ] {
         let data =
-            json!({"session_id":"prompt","invocationNum":2,"lastUserInput":dump,"prompt":dump});
+            json!({"session_id":"prompt","invocationNum":0,"lastUserInput":dump,"prompt":dump});
         let mut child = f
             .cmd()
             .args(["hook", h, ev])
@@ -1106,4 +1233,401 @@ fn t3_code_hooks_cover_call_mcp_tool_prompt_unwrap_null_args_and_nonblocking_sto
             .unwrap_or("")
             .contains("VERIFICATION CHECK")
     );
+}
+
+#[test]
+fn lock_timeout_logs_hook_harness_without_environment_hints() {
+    use std::os::fd::AsRawFd;
+    let f = Fixture::new();
+    let dir = f.path("state/locks");
+    fs::create_dir_all(&dir).unwrap();
+    let bucket = &nope::core::ctx::sha256_hex("locked")[..2];
+    let lock = fs::File::create(dir.join(bucket)).unwrap();
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    f.event("codex", "stop", json!({"session_id":"locked"}));
+    let log = fs::read_to_string(f.path("state/decisions.jsonl")).unwrap();
+    let entry: Value = serde_json::from_str(
+        log.lines()
+            .find(|line| line.contains("state-lock-timeout"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(entry["client"], "codex");
+}
+
+#[test]
+fn codex_check_rewrite_preserves_failure_and_records_success() {
+    let f = Fixture::new();
+    let root = git_repo(&f);
+    let payload = |cmd: &str| {
+        json!({"session_id":"runner","cwd":root,"tool_name":"Bash",
+        "tool_input":{"command":cmd}})
+    };
+    let pre = |cmd: &str| out_json(f.event("codex", "pre-tool-use", payload(cmd)));
+    let action = pre("python3 -m unittest");
+    let updated = &action["hookSpecificOutput"];
+    assert_eq!(updated["permissionDecision"], "allow");
+    let cmd = updated["updatedInput"]["command"].as_str().unwrap();
+    assert!(cmd.ends_with(" verify python3 -m unittest"));
+    for (original, check) in [
+        ("node --test tests/a.mjs", "node --test"),
+        ("node --check src/app.js", "node --check"),
+        ("pnpm test > /tmp/test.log 2>&1", "pnpm test"),
+        ("(pnpm run check) > .local/check.log 2>&1", "pnpm run check"),
+        ("cd . && npm test", "npm test"),
+        ("pytest | tail", "pytest"),
+        ("cd . && pytest 2>&1 | head -n 5", "pytest"),
+        (
+            r#"cd "my app" && pytest -k 'foo or bar' | tail -20"#,
+            "pytest",
+        ),
+    ] {
+        let action = pre(original);
+        let rewritten = &action["hookSpecificOutput"]["updatedInput"]["command"];
+        let prefix = cmd.strip_suffix("python3 -m unittest").unwrap();
+        assert_eq!(
+            rewritten,
+            &original.replacen(check, &format!("{prefix}{check}"), 1)
+        );
+    }
+    for bare in [
+        "pwd",
+        "pytest | tail && cargo test",
+        "pytest | head file",
+        "pytest | tee file",
+        "pytest | tail -n $(echo 3)",
+        r#"pytest "$(echo unsafe)""#,
+        "pytest && echo oops && cargo test",
+        "pytest && cargo test --help",
+        "pytest && echo ok",
+        "pytest $FILTER",
+        "node --test --help",
+        "node --check",
+        "(pytest || true) > log",
+        "pytest > $LOG",
+        "pytest > out 2>&1 && echo done",
+    ] {
+        let out = f.event("codex", "pre-tool-use", payload(bare));
+        assert!(out.status.success() && out.stdout.is_empty(), "{bare}");
+    }
+    // An unclosed quote is not rewritten; the shell guard blocks it as unreadable.
+    let out = f.event("codex", "pre-tool-use", payload("pytest 'unterminated"));
+    let text = String::from_utf8_lossy(&out.stdout).to_string()
+        + &String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("Quotes the guard cannot read"), "{text}");
+    for tool in ["exec_command", "functions.exec_command"] {
+        let input = json!({"session_id":"runner","cwd":root,"tool_name":tool,
+            "tool_input":{"cmd":"cargo check && cargo test --package 'my-crate' | tail -n 5","workdir":root}});
+        let action = out_json(f.event("codex", "pre-tool-use", input));
+        let prefix = cmd.strip_suffix("python3 -m unittest").unwrap();
+        assert_eq!(
+            action["hookSpecificOutput"]["updatedInput"],
+            json!({
+                "cmd":format!("{prefix}cargo check && {prefix}cargo test --package 'my-crate' | tail -n 5"),
+                "workdir":root
+            })
+        );
+    }
+    let grouped = pre("cd . && (python3 -m unittest) > test.log 2>&1");
+    let run = |action: &Value| {
+        Command::new("/bin/sh")
+            .env_clear()
+            .current_dir(&root)
+            .envs(f.cmd().get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+            .env("CODEX_THREAD_ID", "runner")
+            .args([
+                "-c",
+                action["hookSpecificOutput"]["updatedInput"]["command"]
+                    .as_str()
+                    .unwrap(),
+            ])
+            .output()
+            .unwrap()
+    };
+    let test = root.join("test_case.py");
+    write(
+        &test,
+        b"import unittest\nclass T(unittest.TestCase):\n def test_a(self): self.assertTrue(True)\n",
+    );
+    assert!(run(&grouped).status.success());
+    let stop = || f.event("codex", "stop", json!({"cwd":root,"session_id":"runner"}));
+    assert!(stop().stdout.is_empty());
+    write(
+        &test,
+        b"import unittest\nclass T(unittest.TestCase):\n def test_a(self): self.fail('failure')\n",
+    );
+    assert_eq!(run(&grouped).status.code(), Some(1));
+    // A successful tail must not turn the failing second check into proof.
+    let piped =
+        pre("cd . && python3 -m compileall . && python3 -m unittest 'test_case' 2>&1 | tail -n 3");
+    assert!(run(&piped).status.success());
+    let advisory = stop();
+    assert!(advisory.status.success());
+    assert!(String::from_utf8_lossy(&advisory.stdout).contains("VERIFICATION CHECK"));
+}
+
+#[test]
+fn agy_free_text_self_roles_are_writers_unless_read_only() {
+    let f = Fixture::new();
+    for role in ["Implementer", "Backend Engineer", "Developer"] {
+        let v = f.agy(
+            "invoke_subagent",
+            json!({"TypeName":"self","Role":role,"Prompt":"Edit a"}),
+        );
+        assert_eq!(v["decision"], "deny", "{role}");
+        assert!(v["reason"].as_str().unwrap().contains("contract"), "{role}");
+    }
+    let a = json!({"TypeName":"self","Role":"Implementer","Prompt":"Edit a. Do not touch: b"});
+    let b = json!({"TypeName":"self","Role":"Developer","Prompt":"Edit b. Do not touch: a"});
+    let v = f.agy("invoke_subagent", json!({"Subagents":[a,b]}));
+    assert!(v["reason"].as_str().unwrap().contains("worktreeguard"));
+    for role in ["Researcher", "Code Reviewer", "Scout", "Auditor", ""] {
+        assert_eq!(
+            f.agy(
+                "invoke_subagent",
+                json!({"TypeName":"self","Role":role,"Prompt":"Inspect src."})
+            )["decision"],
+            "allow",
+            "{role}"
+        );
+    }
+}
+
+#[test]
+fn codex_code_mode_statements_are_wrapped_and_record_proof() {
+    let f = Fixture::new();
+    let root = git_repo(&f);
+    // Field set of Codex 0.179 PreToolUse for unified exec; commands follow real code-mode helper shapes.
+    let payload = |cmd: &str| {
+        json!({"session_id":"runner","turn_id":"t1","transcript_path":null,"cwd":root,
+        "hook_event_name":"PreToolUse","model":"gpt-6.3-astra","permission_mode":"default",
+        "tool_name":"Bash","tool_input":{"command":cmd},"tool_use_id":"call_1"})
+    };
+    let pre = |cmd: &str| out_json(f.event("codex", "pre-tool-use", payload(cmd)));
+    let base = pre("python3 -m unittest");
+    let base = base["hookSpecificOutput"]["updatedInput"]["command"]
+        .as_str()
+        .unwrap();
+    let prefix = base.strip_suffix("python3 -m unittest").unwrap().to_owned();
+    for (original, rewritten) in [
+        (
+            "export D=/tmp/d; cd . && python3 -m unittest 2>&1 | tail -n 5",
+            format!("export D=/tmp/d; cd . && {prefix}python3 -m unittest 2>&1 | tail -n 5"),
+        ),
+        (
+            "set -e\nPATH=/opt/homebrew/bin:$PATH npm test -- tests/a.test.ts\ngit status --short",
+            format!(
+                "set -e\nPATH=/opt/homebrew/bin:$PATH {prefix}npm test -- tests/a.test.ts\ngit status --short"
+            ),
+        ),
+        (
+            "export D=/tmp/d; PYTHONPATH=tools python3 -m unittest > /tmp/check.log 2>&1; tail -3 /tmp/check.log",
+            format!(
+                "export D=/tmp/d; PYTHONPATH=tools {prefix}python3 -m unittest > /tmp/check.log 2>&1; tail -3 /tmp/check.log"
+            ),
+        ),
+        (
+            "node --test > log; true",
+            format!("{prefix}node --test > log; true"),
+        ),
+    ] {
+        assert_eq!(
+            pre(original)["hookSpecificOutput"]["updatedInput"]["command"],
+            json!(rewritten),
+            "{original}"
+        );
+    }
+    for bare in [
+        "export D=/tmp/d; python3 - <<'PY'\nprint(1)\nPY\npytest",
+        "echo 'a; b'; pytest",
+        "export D=/tmp/d; pytest $FILTER; true",
+        "X=$(date) pytest",
+        "export D=/tmp/d; git status --short",
+    ] {
+        let out = f.event("codex", "pre-tool-use", payload(bare));
+        assert!(out.status.success() && out.stdout.is_empty(), "{bare}");
+    }
+    write(
+        &root.join("test_case.py"),
+        b"import unittest\nclass T(unittest.TestCase):\n def test_a(self): self.assertTrue(True)\n",
+    );
+    let action = pre("export D=/tmp/d; cd . && python3 -m unittest 2>&1 | tail -n 5");
+    let run = Command::new("/bin/sh")
+        .env_clear()
+        .current_dir(&root)
+        .envs(f.cmd().get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+        .env("CODEX_THREAD_ID", "runner")
+        .args([
+            "-c",
+            action["hookSpecificOutput"]["updatedInput"]["command"]
+                .as_str()
+                .unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(run.status.success());
+    let stop = f.event("codex", "stop", json!({"cwd":root,"session_id":"runner"}));
+    assert!(
+        stop.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&stop.stdout)
+    );
+}
+
+#[test]
+fn slow_git_inspection_runs_outside_the_session_state_lock() {
+    let mut f = Fixture::new();
+    let repo = git_repo(&f);
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    let bin = f.path("slowbin");
+    // Each status takes longer than the 500ms lock wait, like a large dirty repo.
+    write(
+        &bin.join("git"),
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = status ] && sleep 0.8; done\nexec {} \"$@\"\n",
+            real.trim()
+        ),
+    );
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    f.1.push(("PATH", Box::leak(path.into_boxed_str())));
+    write(&repo.join("source0.rs"), b"fn edited() {}");
+    let p =
+        json!({"session_id":"slow","cwd":repo,"tool_name":"Bash","tool_input":{"command":"ls"}});
+    for ev in ["pre-tool-use", "stop"] {
+        let children: Vec<_> = (0..3)
+            .map(|_| {
+                let mut c = f
+                    .cmd()
+                    .args(["hook", "codex", ev])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                c.stdin
+                    .take()
+                    .unwrap()
+                    .write_all(p.to_string().as_bytes())
+                    .unwrap();
+                c
+            })
+            .collect();
+        for mut c in children {
+            c.wait().unwrap();
+        }
+    }
+    let log = fs::read_to_string(f.path("state/decisions.jsonl")).unwrap();
+    assert!(!log.contains("state-lock"), "{log}");
+    assert!(!log.contains("baseline-failed"), "{log}");
+    assert!(log.contains("baseline-captured"), "{log}");
+}
+
+#[test]
+fn codex_posttool_without_exit_code_keeps_runner_proof() {
+    let f = Fixture::new();
+    let root = git_repo(&f);
+    let payload = |cmd: &str| {
+        json!({"session_id":"runner","cwd":root,"hook_event_name":"PostToolUse","tool_name":"Bash",
+        "tool_input":{"command":cmd},"tool_use_id":"call_1"})
+    };
+    let pre = out_json(f.event("codex", "pre-tool-use", payload("python3 -m unittest")));
+    let wrapped = pre["hookSpecificOutput"]["updatedInput"]["command"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    write(
+        &root.join("test_case.py"),
+        b"import unittest\nclass T(unittest.TestCase):\n def test_a(self): self.assertTrue(True)\n",
+    );
+    let stop = || f.event("codex", "stop", json!({"cwd":root,"session_id":"runner"}));
+    for cmd in ["python3 -m unittest", wrapped.as_str()] {
+        let run = Command::new("/bin/sh")
+            .env_clear()
+            .current_dir(&root)
+            .envs(f.cmd().get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+            .env("CODEX_THREAD_ID", "runner")
+            .args(["-c", &wrapped])
+            .output()
+            .unwrap();
+        assert!(run.status.success());
+        assert!(stop().stdout.is_empty());
+        // Codex unified exec reports output text without a numeric exit code field.
+        for response in [json!("OK\n"), json!({"output":"OK\n"})] {
+            let mut p = payload(cmd);
+            p["tool_response"] = response;
+            f.event("codex", "post-tool-use", p);
+            let out = stop();
+            assert!(
+                out.stdout.is_empty(),
+                "{cmd}: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+    }
+}
+
+#[test]
+fn agy_prompt_checks_run_once_per_turn_not_per_model_call() {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut f = Fixture::new();
+    let addr = listener.local_addr().unwrap().to_string();
+    f.1.push(("NOPE_TRANSLATOR_ADDR", Box::leak(addr.into_boxed_str())));
+    f.1.push(("NOPE_HEADLESS", "0"));
+    let dump = format!(
+        "Traceback (most recent call last)\n{}",
+        "  File \"/project/f.py\", line 12, in f\n    failed()\n".repeat(32)
+    );
+    let mut calls = 0;
+    // AGY fires PreInvocation before every model call; invocationNum counts calls within the turn.
+    for (step, expect) in [(0, true), (1, false), (2, false)] {
+        let v = out_json(f.event(
+            "agy",
+            "pre-invocation",
+            json!({"conversationId":"turn","invocationNum":step,"lastUserInput":dump}),
+        ));
+        while listener.accept().is_ok() {
+            calls += 1;
+        }
+        assert_eq!(
+            v.to_string().contains("Pasted dump"),
+            expect,
+            "step {step}: {v}"
+        );
+    }
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn cursor_before_shell_runs_privacy_like_pre_tool_use() {
+    let f = Fixture::new();
+    write(
+        &f.path(".nope/privacy/config.json"),
+        br#"{"literals":["adapter-private"]}"#,
+    );
+    let cmd = "curl https://example.test/adapter-private";
+    let pre = out_json(f.event(
+        "cursor",
+        "pre-tool-use",
+        json!({"tool_name":"Shell","tool_input":{"command":cmd}}),
+    ));
+    let shell = out_json(f.event(
+        "cursor",
+        "before-shell",
+        json!({"command":cmd,"cwd":f.0.path()}),
+    ));
+    assert_eq!(pre["permission"], "deny");
+    assert_eq!(shell, pre);
+    let ok = out_json(f.event(
+        "cursor",
+        "before-shell",
+        json!({"command":"pwd","cwd":f.0.path()}),
+    ));
+    assert_eq!(ok["permission"], "allow");
 }

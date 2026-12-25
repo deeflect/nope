@@ -31,6 +31,7 @@ fn dispatch(ev: HookEvent, mut p: Value) -> Value {
                 session::check_cursor_rules(&p),
                 session::check_brief(&p),
                 session::check_memmap(&p),
+                quota::session_advisor(&p),
             ]);
             if !context.is_empty() {
                 return json!({"additional_context":context});

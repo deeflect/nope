@@ -1,6 +1,7 @@
 use super::{
-    bigread, gitguard,
+    bigread, deploy, gitguard,
     privacy::{has_secret, re, shell_quote, split_shell},
+    skills,
 };
 use crate::core::{ctx, event::GuardAction};
 use serde_json::Value;
@@ -96,22 +97,276 @@ fn unquote(s: &str) -> String {
 }
 
 type Bodies = Rc<RefCell<Vec<String>>>;
+/// A segment `commands` emits for a heredoc that never meets its delimiter.
+const UNCLOSED: &str = "\0unclosed-heredoc";
+/// `s` ends in a `\` that escapes the newline after it, not an escaped `\\`.
+fn continues(s: &str) -> bool {
+    (s.len() - s.trim_end_matches('\\').len()) % 2 == 1
+}
+/// A segment `commands` emits where it cannot tell where a quote, `$(…)`, backtick or `${…}` ends.
+const UNREAD: &str = "\0unread-quote";
+/// Past a `'…'` or `$'…'` body starting at `i`; `\` escapes only in `$'…'`.
+fn quote_end(s: &[u8], mut i: usize, escapes: bool) -> Option<usize> {
+    loop {
+        i = match *s.get(i)? {
+            b'\'' => return Some(i + 1),
+            b'\\' if escapes => i + 2,
+            _ => i + 1,
+        }
+    }
+}
+/// Past a backtick body: bash and zsh end it at the next unescaped backtick, whatever quotes it holds.
+fn tick_end(s: &[u8], mut i: usize) -> Option<usize> {
+    loop {
+        i = match *s.get(i)? {
+            b'`' => return Some(i + 1),
+            b'\\' => i + 2,
+            _ => i + 1,
+        }
+    }
+}
+/// Past `((…))` starting at its first `(`; quotes, escapes or a newline inside are not modelled.
+fn arith_end(s: &[u8], mut i: usize) -> Option<usize> {
+    let mut open = 0;
+    loop {
+        match *s.get(i)? {
+            b'(' => open += 1,
+            b')' if open == 1 => return Some(i + 1),
+            b')' => open -= 1,
+            b'\'' | b'"' | b'`' | b'\\' | b'\n' => return None,
+            _ => {}
+        }
+        i += 1
+    }
+}
+/// Past `"…"` whose body starts at `i`, reading `$(…)`, `${…}` and backticks nested in it.
+fn dq_end(s: &[u8], mut i: usize, depth: u8, legacy: bool) -> Option<usize> {
+    loop {
+        i = match *s.get(i)? {
+            b'"' => return Some(i + 1),
+            b'\\' => i + 2,
+            b'`' => tick_end(s, i + 1)?,
+            b'$' => dollar_end(s, i, depth, legacy, true)?,
+            _ => i + 1,
+        }
+    }
+}
+/// Past `$(…)`, `$((…))` or `${…}` at `i`, or just past the `$`.
+fn dollar_end(s: &[u8], i: usize, depth: u8, legacy: bool, dq: bool) -> Option<usize> {
+    if depth > 32 {
+        return None;
+    }
+    match (s.get(i + 1), s.get(i + 2)) {
+        (Some(b'('), Some(b'(')) => arith_end(s, i + 1),
+        (Some(b'('), _) => Some(subst_end(s, i + 2, depth + 1, legacy)? + 1),
+        (Some(b'{'), _) => brace_end(s, i + 2, depth + 1, legacy, dq),
+        (Some(b'\''), _) if !dq => quote_end(s, i + 2, true),
+        _ => Some(i + 1),
+    }
+}
+/// Past `${…}` whose body starts at `i`. Where bash and zsh read it differently, None.
+fn brace_end(s: &[u8], mut i: usize, depth: u8, legacy: bool, dq: bool) -> Option<usize> {
+    loop {
+        i = match *s.get(i)? {
+            b'}' => return Some(i + 1),
+            // zsh counts a nested `{` unquoted and bash does not; bash reads `'` as a quote inside "…${…}", zsh as a letter.
+            b'{' if !dq => return None,
+            b'\'' if dq => return None,
+            b'\'' => quote_end(s, i + 1, false)?,
+            b'\\' => i + 2,
+            b'"' => dq_end(s, i + 1, depth, legacy)?,
+            b'`' => tick_end(s, i + 1)?,
+            b'$' => dollar_end(s, i, depth, legacy, dq)?,
+            _ => i + 1,
+        }
+    }
+}
+/// Where the shell word at `i` ends. None when a quote has no clear end.
+fn word_end(s: &[u8], mut i: usize, depth: u8, legacy: bool) -> Option<usize> {
+    while let Some(&c) = s.get(i) {
+        i = match c {
+            b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>' => break,
+            b'\\' => i + 2,
+            b'\'' => quote_end(s, i + 1, false)?,
+            b'"' => dq_end(s, i + 1, depth, legacy)?,
+            b'`' => tick_end(s, i + 1)?,
+            // An unquoted `$(` stays split into `$` and `(` for the reader below.
+            b'$' if s.get(i + 1) != Some(&b'(') => dollar_end(s, i, depth, legacy, false)?,
+            _ => i + 1,
+        }
+    }
+    Some(i.min(s.len()))
+}
+/// The `)` that closes a `$(` whose text starts at `i`. `legacy` reads heredoc bodies as code,
+/// as bash 3.2 does inside `$(…)`. None when unclosed or not modelled.
+fn subst_end(s: &[u8], mut i: usize, depth: u8, legacy: bool) -> Option<usize> {
+    let (mut open, mut cases, mut first) = (0, 0, true);
+    let mut pending: Vec<(String, bool, bool)> = vec![];
+    while i < s.len() {
+        match s[i] {
+            b' ' | b'\t' => i += 1,
+            b'\n' => {
+                i += 1;
+                first = true;
+                for (delimiter, strip, quoted) in pending.drain(..) {
+                    loop {
+                        if i >= s.len() {
+                            return None;
+                        }
+                        let mut end = s[i..]
+                            .iter()
+                            .position(|&c| c == b'\n')
+                            .map_or(s.len(), |e| i + e);
+                        while !quoted
+                            && end < s.len()
+                            && continues(&String::from_utf8_lossy(&s[i..end]))
+                        {
+                            end = s[end + 1..]
+                                .iter()
+                                .position(|&c| c == b'\n')
+                                .map_or(s.len(), |e| end + 1 + e);
+                        }
+                        let line = String::from_utf8_lossy(&s[i..end]).replace("\\\n", "");
+                        i = end + 1;
+                        if (if strip {
+                            line.trim_start_matches('\t')
+                        } else {
+                            &line
+                        }) == delimiter
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            b'#' => {
+                i = s[i..]
+                    .iter()
+                    .position(|&c| c == b'\n')
+                    .map_or(s.len(), |e| i + e)
+            }
+            b'(' if s.get(i + 1) == Some(&b'(') => i = arith_end(s, i)?,
+            b'(' => (open, i, first) = (open + 1, i + 1, true),
+            b')' if open > 0 => (open, i) = (open - 1, i + 1),
+            // A `pat)` inside `case … esac` does not close the `$(`.
+            b')' if cases > 0 => (i, first) = (i + 1, true),
+            b')' => return Some(i),
+            b'<' if s.get(i + 1) == Some(&b'<') && s.get(i + 2) != Some(&b'<') => {
+                let strip = s.get(i + 2) == Some(&b'-');
+                i += if strip { 3 } else { 2 };
+                while matches!(s.get(i), Some(b' ' | b'\t')) {
+                    i += 1
+                }
+                let end = word_end(s, i, depth, legacy)?;
+                let word = String::from_utf8_lossy(&s[i..end]).into_owned();
+                if word.is_empty() {
+                    return None;
+                }
+                if !legacy {
+                    pending.push((
+                        unquote(&word) + if word.ends_with('\r') { "\r" } else { "" },
+                        strip,
+                        word.contains(['\'', '"', '\\']),
+                    ))
+                }
+                i = end
+            }
+            b'<' if s.get(i + 1) == Some(&b'<') => i += 3,
+            b';' | b'&' | b'|' => (i, first) = (i + 1, true),
+            b'<' | b'>' => i += 1,
+            _ => {
+                let end = word_end(s, i, depth, legacy).filter(|e| *e > i)?;
+                let w = &s[i..end];
+                if first && w == b"case" {
+                    cases += 1
+                } else if w == b"esac" && cases > 0 {
+                    cases -= 1
+                }
+                first = matches!(
+                    w,
+                    b"do"
+                        | b"then"
+                        | b"else"
+                        | b"elif"
+                        | b"if"
+                        | b"while"
+                        | b"until"
+                        | b"!"
+                        | b"{"
+                        | b"time"
+                );
+                i = end
+            }
+        }
+    }
+    None
+}
+/// The outermost `$(…)` bodies in a word, as the shell reads them; single-quoted text is skipped.
+fn subst_bodies(t: &str) -> Vec<&str> {
+    let s = t.as_bytes();
+    let (mut out, mut i, mut dq) = (vec![], 0, false);
+    while i < s.len() {
+        let next = match s[i] {
+            b'"' => {
+                dq = !dq;
+                Some(i + 1)
+            }
+            b'\\' => Some(i + 2),
+            b'\'' if !dq => quote_end(s, i + 1, false),
+            b'$' if !dq && s.get(i + 1) == Some(&b'\'') => quote_end(s, i + 2, true),
+            b'`' => tick_end(s, i + 1),
+            b'$' if s.get(i + 1) == Some(&b'(') && s.get(i + 2) != Some(&b'(') => {
+                subst_end(s, i + 2, 0, false).map(|e| {
+                    out.push(&t[i + 2..e]);
+                    e + 1
+                })
+            }
+            _ => Some(i + 1),
+        };
+        // One pass: text past a quote with no end is not read again.
+        let Some(n) = next else { break };
+        i = n
+    }
+    out
+}
 fn commands(cmd: &str) -> Vec<(Vec<String>, Bodies)> {
     let token = re!(
-        r#"(?s)[ \t\r]+|\#[^\n]*|\n|&&|\|\||<<<|<<-?|>>|[;&|()<>]|(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\;&|()<>])+"#
+        r#"^(?:[ \t]+|\#[^\n]*|\n|&&|\|\||<(?:\\\n)*<(?:\\\n)*<|<(?:\\\n)*<(?:(?:\\\n)*-)?|>>|>\||[;&|()<>])"#
     );
+    let b = cmd.as_bytes();
     let mut pos = 0;
     let mut segment: Vec<String> = Vec::new();
     let mut bodies = Bodies::default();
     let mut result = Vec::new();
-    let mut pending: Vec<(String, bool, Bodies)> = Vec::new();
+    let mut pending: Vec<(String, bool, bool, Bodies)> = Vec::new();
+    // Open parens; true inside `$((…))` or `((…))`, where `<<` is a shift, not a heredoc.
+    let mut parens: Vec<bool> = Vec::new();
+    let mut shifted = false; // a `<<` read as a shift inside the open `((`
     while pos < cmd.len() {
-        let Some(m) = token.find_at(cmd, pos).filter(|m| m.start() == pos) else {
-            break;
+        let start = pos;
+        pos = match token.find(&cmd[pos..]) {
+            Some(m) => pos + m.end(),
+            None => {
+                let end = word_end(b, pos, 0, false).filter(|e| *e > pos);
+                // bash 3.2 reads a heredoc body inside "$(…)" as code: a word it ends elsewhere hides text.
+                let legacy = || word_end(b, pos, 0, true);
+                match end {
+                    Some(e) if !cmd[pos..e].contains("<<") || legacy().is_none_or(|l| l == e) => e,
+                    _ => {
+                        result.push((vec![UNREAD.into(), start.to_string()], Bodies::default()));
+                        break;
+                    }
+                }
+            }
         };
-        pos = m.end();
-        let t = m.as_str();
+        let t = &cmd[start..pos];
+        let t = if t == ">|" { ">" } else { t };
         if matches!(t, "\n" | ";" | "&&" | "||" | "|" | "&") {
+            // zsh reads an unclosed `((`/`$((` as subshells, so that `<<` may start a heredoc.
+            if t == "\n" && shifted && parens.last() == Some(&true) {
+                result.push((vec![UNCLOSED.into()], Bodies::default()));
+                break;
+            }
             let mut next = Bodies::default();
             if let Some(head) = segment.first() {
                 if t == "|" {
@@ -147,6 +402,14 @@ fn commands(cmd: &str) -> Vec<(Vec<String>, Bodies)> {
                         "cat" if a.is_empty() || matches!(a[0].as_str(), "<<" | "<<-") => {
                             next = bodies.clone()
                         }
+                        // `cat x.sh | bash` runs the file's lines, as `. x.sh` does.
+                        "cat"
+                            if a.iter()
+                                .all(|x| !x.starts_with('-') && !x.contains(['<', '>'])) =>
+                        {
+                            next.borrow_mut()
+                                .extend(a.iter().map(|f| format!(". {}", shell_quote(f))))
+                        }
                         "echo" => next.borrow_mut().push(a.join(" ")),
                         "printf"
                             if a.first()
@@ -165,31 +428,92 @@ fn commands(cmd: &str) -> Vec<(Vec<String>, Bodies)> {
             }
             bodies = next;
             if t == "\n" {
-                for (delimiter, strip, dest) in pending.drain(..) {
+                for (delimiter, strip, quoted, dest) in pending.drain(..) {
                     let start = pos;
+                    let mut closed = false;
                     while pos < cmd.len() {
                         let old = pos;
-                        let end = cmd[pos..].find('\n').map_or(cmd.len(), |i| pos + i);
-                        let line = &cmd[pos..end];
+                        let mut end = cmd[pos..].find('\n').map_or(cmd.len(), |i| pos + i);
+                        // An unquoted body joins `\`-newline before the delimiter is matched; a quoted one never does.
+                        while !quoted && end < cmd.len() && continues(&cmd[pos..end]) {
+                            end = cmd[end + 1..].find('\n').map_or(cmd.len(), |i| end + 1 + i);
+                        }
+                        let line = cmd[pos..end].replace("\\\n", "");
                         pos = (end + 1).min(cmd.len());
                         if (if strip {
                             line.trim_start_matches('\t')
                         } else {
-                            line
+                            &line
                         }) == delimiter
                         {
-                            dest.borrow_mut().push(cmd[start..old].into());
+                            // A quoted body reaches its reader raw; joined too, as earlier rounds read it.
+                            let body = &cmd[start..old];
+                            let joined = body.replace("\\\n", "");
+                            let mut d = dest.borrow_mut();
+                            if quoted && joined != body {
+                                d.push(body.into())
+                            }
+                            d.push(joined);
+                            closed = true;
                             break;
                         }
+                    }
+                    // The shell runs the rest as the body; the guard cannot tell what it hides.
+                    if !closed {
+                        result.push((vec![UNCLOSED.into()], Bodies::default()))
                     }
                 }
             }
         } else if !t.trim().is_empty() && !t.starts_with('#') && t != "\\\n" {
-            if segment
-                .last()
-                .is_some_and(|x| matches!(x.as_str(), "<<" | "<<-"))
+            // Line continuation: `g\<newline>it` is `git`. Heredoc bodies are read raw above.
+            let joined = t.replace("\\\n", "");
+            let t = joined.as_str();
+            if t.is_empty() {
+                continue;
+            }
+            if t == "(" {
+                // Same check for an unquoted `$(` that holds a heredoc.
+                if cmd[..start].ends_with('$')
+                    && !cmd[pos..].starts_with('(')
+                    && cmd[pos..].contains("<<")
+                    && subst_end(b, pos, 0, true)
+                        .is_some_and(|l| Some(l) != subst_end(b, pos, 0, false))
+                {
+                    result.push((vec![UNREAD.into(), start.to_string()], Bodies::default()));
+                    break;
+                }
+                let starts = segment.last().is_none_or(|w| {
+                    matches!(
+                        w.as_str(),
+                        "if" | "elif" | "while" | "until" | "then" | "do" | "else" | "!"
+                    )
+                });
+                parens.push(
+                    parens.last() == Some(&true)
+                        || (cmd[pos..].starts_with('(') && (starts || cmd[..start].ends_with('$'))),
+                )
+            } else if t == ")" && parens.is_empty() {
+                // `case x in a) rm …`: a `)` with no open `(` ends a pattern; the next word is a command.
+                segment.push(t.into());
+                result.push((std::mem::take(&mut segment), bodies.clone()));
+                continue;
+            } else if t == ")" {
+                parens.pop();
+                shifted &= parens.last() == Some(&true);
+            }
+            shifted |= parens.last() == Some(&true) && matches!(t, "<<" | "<<-");
+            if parens.last() != Some(&true)
+                && segment
+                    .last()
+                    .is_some_and(|x| matches!(x.as_str(), "<<" | "<<-"))
             {
-                pending.push((unquote(t), segment.last().unwrap() == "<<-", bodies.clone()))
+                pending.push((
+                    // `<<EOF\r` (a CRLF line) ends only at a line `EOF\r`, as in bash and zsh.
+                    unquote(t) + if t.ends_with('\r') { "\r" } else { "" },
+                    segment.last().unwrap() == "<<-",
+                    t.contains(['\'', '"', '\\']),
+                    bodies.clone(),
+                ))
             }
             // `git${IFS}reset` is three words once the shell expands IFS.
             if t.starts_with('\'') {
@@ -272,21 +596,89 @@ fn backticks(raw: &[String]) -> Vec<String> {
     }
     result
 }
+/// The command without heredoc bodies, one simple command per line: the text a shell runs.
+fn shell_text(cmd: &str) -> String {
+    commands(cmd)
+        .into_iter()
+        .map(|(raw, _)| raw.join(" "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+/// Other ways to set or clear `NAME`: `printf -v`, a `-n` name reference, `unset`, and
+/// `NAME=` right after a quote (`eval "NAME=…"`), which the `NAME=` scan does not see.
+fn set_oddly(n: &str) -> String {
+    format!(
+        r#"|\bprintf\b[^;&|\n]*\s-v\s*['"]?{n}\b|\b(?:declare|local|typeset)\b[^;&|\n]*\s-[A-Za-z]*n[A-Za-z]*\s[^;&|\n]*\b{n}\b|\bunset\b[^;&|\n]*\b{n}\b|["'`]{n}="#
+    )
+}
+/// `NAME` is also set by a loop, `read`-like builtin or `+=`, so no single `NAME=` value holds.
+fn set_otherwise(name: &str, cmd: &str) -> bool {
+    let n = regex::escape(name);
+    regex::Regex::new(&format!(
+        r"\bfor\s+{n}\b|\b(?:read|mapfile|readarray|getopts|select)\b[^;&|\n]*\b{n}\b|(?:^|[\s;&(]){n}\+={}",
+        set_oddly(&n)
+    ))
+    .is_ok_and(|r| r.is_match(cmd))
+}
 fn expand(tok: &str, cmd: &str, session: &Path) -> String {
-    let mut env = HashMap::from([(
-        "TMPDIR".to_owned(),
-        std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp/".into()),
-    )]);
+    let cmd = &shell_text(cmd);
+    let mut env: HashMap<String, Option<String>> = HashMap::new();
+    // An unusable TMPDIR stays unexpanded, so a target built on it is refused.
+    if tmp_root().is_some()
+        && let Ok(t) = std::env::var("TMPDIR")
+    {
+        env.insert("TMPDIR".into(), Some(t));
+    }
     if !re!(r"(?:^|[\s;&(])(?:cd|pushd)\s").is_match(cmd) {
-        env.insert("PWD".into(), session.to_string_lossy().into());
+        env.insert("PWD".into(), Some(session.to_string_lossy().into()));
     }
-    for c in re!(r"(?:^|[\s;&(])([A-Za-z_]\w*)=([^\s;&|)]+)").captures_iter(cmd) {
-        env.insert(c[1].to_string(), c[2].trim_matches(['\'', '"']).to_owned());
+    // A custom IFS splits any value into words the guard cannot see; `IFS=… read` sets it for `read` only.
+    let ifs = re!(r"(?:^|[\s;&(])IFS=([^\s;&|)]*)(\s+read\b)?")
+        .captures_iter(cmd)
+        .any(|c| !c[1].is_empty() && c.get(2).is_none());
+    if ifs {
+        env.clear()
     }
+    // `X=` (empty) is a value too: `S=/tmp/x; S=; rm -rf $S/Users/…` deletes from `/`.
+    for c in re!(r"(?:^|[\s;&(])([A-Za-z_]\w*)=([^\s;&|)]*)").captures_iter(cmd) {
+        // `X=(a b)`, `X=<(…)`: an array or a substitution, not an empty value.
+        let later = cmd[c.get(0).unwrap().end()..].trim_start_matches([' ', '\t']);
+        if c[2].is_empty() && later.starts_with(['(', '<', '>']) {
+            env.insert(c[1].to_string(), None);
+            continue;
+        }
+        let v = c[2].trim_matches(['\'', '"']).to_owned();
+        // `X="a /b"` or `X=a\ /b` captures only `a`; unquoted, the value splits into more words.
+        let split = ifs
+            || c[2].contains('\\')
+            || c[2].matches('"').count() % 2 == 1
+            || c[2].matches('\'').count() % 2 == 1;
+        // Two different values: which one a later word sees is unknown.
+        let e = env
+            .entry(c[1].to_string())
+            .or_insert_with(|| Some(v.clone()));
+        if split || e.as_ref().is_some_and(|o| *o != v) {
+            *e = None
+        }
+    }
+    // `${X:=…}`, zsh `${X::=…}` and `X[i]=…` set X too, and TMPDIR or PWD as well.
+    for c in re!(r"\$\{([A-Za-z_]\w*):{0,2}=|(?:^|[\s;&(])([A-Za-z_]\w*)\[[^\]\s]*\]\+?=").captures_iter(cmd) {
+        env.insert(c.get(1).or(c.get(2)).unwrap().as_str().into(), None);
+    }
+    let env: HashMap<_, _> = env
+        .into_iter()
+        .filter(|(k, _)| k == "PWD" || k == "TMPDIR" || !set_otherwise(k, cmd))
+        .filter_map(|(k, v)| Some((k, v?)))
+        .collect();
     let mut tok = tok.to_owned();
     for _ in 0..3 {
-        let next = re!(r"\$\{?([A-Za-z_]\w*)\}?").replace_all(&tok, |c: &regex::Captures| {
-            env.get(&c[1]).cloned().unwrap_or_else(|| c[0].into())
+        // zsh reads `$X:h` and `$X[2,9]` as a modifier or a slice, and `${X…}` may hold one: left as written.
+        let next = re!(r"\$(?:\{([A-Za-z_]\w*)(\}?)|([A-Za-z_]\w*)([:\[]?))").replace_all(&tok, |c: &regex::Captures| {
+            let name = c.get(1).or(c.get(3)).unwrap().as_str();
+            if c.get(1).is_some_and(|_| c[2].is_empty()) || c.get(4).is_some_and(|m| !m.is_empty()) {
+                return c[0].to_string();
+            }
+            env.get(name).cloned().unwrap_or_else(|| c[0].into())
         });
         if next == tok {
             break;
@@ -294,6 +686,31 @@ fn expand(tok: &str, cmd: &str, session: &Path) -> String {
         tok = next.into_owned();
     }
     tok
+}
+/// The values `for NAME in …` gives NAME, only when every one is a plain name (no `/`, `..`,
+/// glob or expansion) and nothing else sets NAME.
+fn loop_values(name: &str, cmd: &str) -> Option<Vec<String>> {
+    let cmd = &shell_text(cmd);
+    let mut vals = vec![];
+    for c in re!(r"\bfor\s+([A-Za-z_]\w*)\s+in\s+([^;\n]*)").captures_iter(cmd) {
+        if &c[1] != name {
+            continue;
+        }
+        for w in c[2].split_whitespace() {
+            let w = unquote(w);
+            if !re!(r"^[A-Za-z0-9_][A-Za-z0-9._+@%,=-]*$").is_match(&w) || w.contains("..") {
+                return None;
+            }
+            vals.push(w)
+        }
+    }
+    let other = regex::Regex::new(&format!(
+        r"\b(?:read|mapfile|readarray|getopts|select)\b[^;&|\n]*\b{0}\b|(?:^|[\s;&(]){0}\+?=|\bfor\s+{0}\s*(?:;|\n|do\b){1}",
+        regex::escape(name),
+        set_oddly(&regex::escape(name))
+    ))
+    .ok()?;
+    (!vals.is_empty() && !other.is_match(cmd)).then_some(vals)
 }
 fn scratch(p: &str) -> Option<&str> {
     [
@@ -308,18 +725,125 @@ fn scratch(p: &str) -> Option<&str> {
     .find_map(|r| p.strip_prefix(r))
     .or_else(|| p.strip_prefix(&format!("{}/.t3/scratch/", ctx::home_dir().display())))
 }
+/// `p` with every symlink in its existing part resolved; the missing tail is kept as written.
+fn real(p: &Path) -> PathBuf {
+    let mut tail = vec![];
+    let mut cur = p;
+    loop {
+        if let Ok(r) = cur.canonicalize() {
+            return tail.iter().rev().fold(r, |a, c| a.join(c));
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name);
+                cur = parent
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+/// The hook's TMPDIR, only when it is absolute, at least two parts deep and neither home nor
+/// above it; an empty or `/` TMPDIR would make every path scratch.
+fn tmp_root() -> Option<PathBuf> {
+    let t = PathBuf::from(std::env::var_os("TMPDIR")?);
+    let r = real(&t);
+    // Only a real temp folder; a TMPDIR like /Volumes/data would make a whole drive scratch.
+    let temp = ["/private/var/folders", "/private/tmp", "/private/var/tmp", "/tmp", "/var/tmp"];
+    (t.is_absolute()
+        && !t.iter().any(|c| c == "..")
+        && temp.iter().any(|d| r.starts_with(d))
+        // Under /private/var/folders only a user's own `<a>/<b>/T` is temp; the rest holds other users' and caches.
+        && r.strip_prefix("/private/var/folders")
+            .map_or(true, |x| x.iter().nth(2).is_some_and(|c| c == "T"))
+        && !real(&ctx::home_dir()).starts_with(&r))
+    .then_some(r)
+}
+/// Strictly inside a temp root or an agent's scratch or review dir, never the root itself.
+/// T3 thread folders under `.offload/t3/` are real work without git, never scratch.
+fn in_scratch(p: &Path) -> bool {
+    let inside = |root: &Path| {
+        p.strip_prefix(real(root))
+            .is_ok_and(|r| r.components().next().is_some())
+    };
+    [PathBuf::from("/tmp"), PathBuf::from("/var/tmp")]
+        .into_iter()
+        .chain(tmp_root())
+        .any(|r| inside(&r))
+        || ctx::env_var("NOPE_OFFLOAD_ROOT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .is_some_and(|root| {
+                p.strip_prefix(real(Path::new(root.trim())))
+                    .is_ok_and(|r| {
+                        let c: Vec<_> = r.iter().map(|c| c.to_string_lossy()).collect();
+                        c.first().is_some_and(|f| f.starts_with("review-"))
+                            || (c.first().is_some_and(|f| f != "t3")
+                                && c.iter().rev().skip(1).any(|x| x.starts_with("scratch")))
+                    })
+            })
+}
+/// Every path `p` can name, after symlinks resolve, is inside a scratch root; a glob or brace
+/// only in the last part, and then only below a literal dir that is itself inside the root.
+fn scratch_target(p: &Path) -> bool {
+    let wild = |c: &str| c.contains(['*', '?', '[', '$', '{']);
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
+    let dir = match p.parent() {
+        Some(dir) if wild(&name) => dir,
+        _ => p,
+    };
+    !dir.iter().any(|c| wild(&c.to_string_lossy())) && in_scratch(&real(dir))
+}
+/// Every value `tok` can take is a path rm may delete without asking: inside a scratch root,
+/// inside the project, or relative. Anything not provable is refused.
 fn safe_target(tok: &str, cmd: &str, session: &Path) -> bool {
-    let p = ctx::expand_tilde(&expand(tok, cmd, session));
+    let s = expand(tok, cmd, session);
+    if s.contains("$(") || s.contains('`') {
+        return false;
+    }
+    // A trailing `/` follows a link in the last part, so that part must be written out.
+    let mut base = s.as_str();
+    while let Some(b) = base.strip_suffix('/').or_else(|| base.strip_suffix("/.")) {
+        base = b
+    }
+    if base.len() < s.len()
+        && base
+            .rsplit('/')
+            .next()
+            .is_some_and(|l| l.contains(['*', '?', '[', '$', '{']))
+    {
+        return false;
+    }
+    // Loop variables: each value the loop gives is judged as a literal path.
+    let mut paths = vec![s.clone()];
+    for c in re!(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))").captures_iter(&s) {
+        let name = c.get(1).or(c.get(2)).unwrap().as_str();
+        let Some(vals) = loop_values(name, cmd) else {
+            return false;
+        };
+        paths = paths
+            .iter()
+            .flat_map(|p| vals.iter().map(|v| p.replace(&c[0], v)))
+            .collect();
+        if paths.len() > 256 {
+            return false;
+        }
+    }
+    paths
+        .iter()
+        .all(|s| !s.contains('$') && literal_target(s, session))
+}
+fn literal_target(s: &str, session: &Path) -> bool {
+    let p = ctx::expand_tilde(s);
     let s = p.to_string_lossy();
     if s.split('/').any(|x| x == "..") {
         return false;
     }
-    if let Some(rest) = scratch(&s) {
-        let f = rest.split('/').next().unwrap();
-        return !f.is_empty() && !f.contains(['*', '?', '[', '$']);
-    }
-    if s.contains('$') {
-        return false;
+    // Relative paths would resolve against the hook's own folder, not the shell's.
+    if p.is_absolute() && scratch_target(&p) {
+        return true;
     }
     if !s.starts_with(['/', '~']) {
         let normal = s
@@ -331,6 +855,151 @@ fn safe_target(tok: &str, cmd: &str, session: &Path) -> bool {
     !ctx::home_dir().starts_with(session)
         && s.strip_prefix(&format!("{}/", session.display()))
             .is_some_and(|r| !matches!(r.trim_matches('/'), "" | "*" | "."))
+}
+/// An `rm -r` target that may name something outside the project or scratch.
+fn unsafe_target(t: &str, cmd: &str, session: &Path) -> bool {
+    // Brace expansion can name any path; only plain names in the last part are judged.
+    for b in [t.to_owned(), expand(t, cmd, session)] {
+        let b = re!(r"\$\{[^}]*\}").replace_all(&b, "");
+        if b.find('{')
+            .is_some_and(|i| b[i..].contains(['/', '~']) || b.contains(".."))
+        {
+            return true;
+        }
+    }
+    (t.starts_with(['/', '~'])
+        || t.contains(['$', '`'])
+        || t.contains("..")
+        || t.ends_with('/')
+        || matches!(t, "*" | "." | "./" | "./*"))
+        && !safe_target(t, cmd, session)
+}
+/// A `cd` target the guard may join onto the known folder even though it did not resolve.
+fn plain_name(to: &str) -> bool {
+    re!(r"^[A-Za-z0-9_.][A-Za-z0-9._+@%,=/-]*$").is_match(to) && !to.split('/').any(|c| c == "..")
+}
+/// Why a relative delete that a `cd` moved out of the project is refused, and what to do instead.
+fn moved_why(t: &str, cwd: &Path, lost: Option<&str>, moved: Option<&str>) -> String {
+    let fix = "Use an absolute path inside the project or a scratch folder, or run the delete from the project folder.";
+    let dir = match lost {
+        None => real(cwd),
+        Some(to) if plain_name(to) => real(&cwd.join(to)),
+        Some(_) => {
+            return format!(
+                "Relative delete moved by `cd`: the guard cannot tell where `{}` leaves the shell, so `{t}` may land outside the project. {fix}",
+                moved.unwrap_or("cd")
+            );
+        }
+    };
+    let path = format!("{}/{}", dir.display(), t.trim_start_matches("./"));
+    match moved {
+        Some(m) => format!(
+            "Relative delete moved by `cd`: after `{m}` the shell is in {}, so `{t}` is {path}, outside the project. {fix}",
+            dir.display()
+        ),
+        None => format!(
+            "Relative delete outside the project: the shell is in {}, so `{t}` is {path}. {fix}",
+            dir.display()
+        ),
+    }
+}
+/// A relative delete target that lands outside the project: after a `cd` that left it, or after
+/// a `cd` that did not resolve, unless that `cd` named a plain folder below the known one.
+/// Another repo's work tree counts as a project (`cd ../other && rm -rf dist`); home and its parents never do.
+fn moved_target(t: &str, cmd: &str, session: &Path, cwd: &Path, lost: Option<&str>) -> bool {
+    let e = expand(t, cmd, session);
+    if e.starts_with(['/', '~']) {
+        return false; // judged as written by unsafe_target
+    }
+    let base = match lost {
+        None => cwd.to_path_buf(),
+        // `mkdir -p out && cd out`: a plain name that no link made in this command points away.
+        Some(to)
+            if plain_name(to)
+                && !cmd.contains("CDPATH")
+                && !new_links(cmd, session).iter().any(|(l, _)| {
+                    let (to, l) = (to.trim_start_matches("./"), l.trim_start_matches("./"));
+                    to.trim_end_matches('/') == l.trim_end_matches('/') || to.starts_with(&format!("{l}/"))
+                }) =>
+        {
+            cwd.join(to)
+        }
+        Some(_) => return true,
+    };
+    let r = real(&base);
+    let home = real(&ctx::home_dir());
+    !r.starts_with(real(session))
+        && !ctx::find_git_root_fast(&r).is_some_and(|g| !home.starts_with(&g))
+        && unsafe_target(&format!("{}/{e}", r.display()), cmd, session)
+}
+/// Names this command points elsewhere before a delete can reach them: `ln -s` link names
+/// (false), and `mv` destinations that receive something from outside the project (true).
+fn new_links(cmd: &str, session: &Path) -> Vec<(String, bool)> {
+    let mut out = vec![];
+    for (raw, _) in commands(cmd) {
+        let words: Vec<String> = raw.iter().map(|x| unquote(x)).collect();
+        let Some(i) = words
+            .iter()
+            .position(|w| matches!(w.rsplit('/').next(), Some("ln" | "mv")))
+        else {
+            continue;
+        };
+        let mv = words[i].ends_with("mv");
+        // `2>/dev/null` is a redirect, not an operand; the words as written are read too.
+        let mut plain: Vec<String> = vec![];
+        let mut it = words[i + 1..].iter();
+        while let Some(a) = it.next() {
+            if matches!(a.as_str(), "<" | ">" | ">>") {
+                it.next();
+                if plain
+                    .last()
+                    .is_some_and(|l| l.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    plain.pop();
+                }
+            } else {
+                plain.push(a.clone())
+            }
+        }
+        for args in [plain, words[i + 1..].to_vec()] {
+            if !mv
+                && !args.iter().any(|a| {
+                    a == "--symbolic"
+                        || (a.starts_with('-') && !a.starts_with("--") && a.contains('s'))
+                })
+            {
+                continue;
+            }
+            let (mut pos, mut dirs) = (vec![], vec![]);
+            let mut it = args.iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "-t" | "--target-directory" => dirs.extend(it.next().cloned()),
+                    a if a.starts_with("--target-directory=") => dirs.push(a[19..].into()),
+                    a if a.starts_with('-') => {}
+                    a => pos.push(a.to_owned()),
+                }
+            }
+            if dirs.is_empty() && pos.len() > 1 {
+                dirs.extend(pos.pop())
+            } else if dirs.is_empty() && !mv {
+                // One operand links its basename into the current folder.
+                dirs.extend(
+                    pos.iter()
+                        .filter_map(|s| s.rsplit('/').next().map(String::from)),
+                )
+            }
+            if mv && !pos.iter().any(|p| unsafe_target(p, cmd, session)) {
+                continue;
+            }
+            out.extend(dirs.into_iter().map(|d| (d, mv)))
+        }
+    }
+    out.iter()
+        .flat_map(|(l, m)| [(l.clone(), *m), (expand(l, cmd, session), *m)])
+        .map(|(l, m)| (l.trim_end_matches('/').to_owned(), m))
+        .filter(|(l, _)| !l.is_empty())
+        .collect()
 }
 
 fn protected_write(target: &str) -> Option<String> {
@@ -441,10 +1110,9 @@ fn identity(git: &[String], cwd: &Path, overridden: bool) -> Option<String> {
     let Ok(out) = run(&["rev-parse", "--absolute-git-dir", "--show-toplevel"]) else {
         return Some(failed.into());
     };
-    if !String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .any(|p| gitguard::matches_alt_git_path(&Path::new(p).canonicalize().unwrap_or_else(|_| p.into())))
-    {
+    if !String::from_utf8_lossy(&out.stdout).lines().any(|p| {
+        gitguard::matches_alt_git_path(&Path::new(p).canonicalize().unwrap_or_else(|_| p.into()))
+    }) {
         return None;
     }
     if overridden {
@@ -672,19 +1340,44 @@ fn inspect(
     if depth > 4 {
         return Some("Nested shell depth exceeded.".into());
     }
-    let joined = cmd.replace("\\\n", ""); // line continuation: `g\<newline>it` is `git`
-    let cmd = joined.as_str();
+    // Each `$(` level is read again one level down, and past 4 levels the answer is a block; a
+    // deep nest is refused here, before that rereading takes quadratic time.
+    let (mut open, mut levels) = (vec![], 0);
+    for (i, c) in cmd.bytes().enumerate() {
+        match c {
+            b'(' => {
+                let s = i > 0 && matches!(cmd.as_bytes()[i - 1], b'$' | b'<' | b'>');
+                levels += s as usize;
+                open.push(s)
+            }
+            b')' => levels -= open.pop().unwrap_or(false) as usize,
+            _ => {}
+        }
+        if levels > 8 {
+            return Some("Command substitutions nested more than 8 deep: the guard cannot check them. Split the command into steps.".into());
+        }
+    }
     let mut scopes = vec![];
+    let mut lost: Option<String> = None; // a `cd` that did not resolve: the real folder is unknown
+    let mut moved: Option<String> = None; // the last `cd`, `pushd`, `popd` or `eval cd`, as written
     let mut closing = 0;
     for (raw, body) in commands(cmd) {
+        if raw[0] == UNREAD {
+            return Some("Quotes the guard cannot read: a quote, `$(…)`, backtick or `${…}` with no clear end, or one bash and zsh end in different places. The shell may run text the guard never checked. Close every quote, or put the text in a file or a quoted heredoc (<<'EOF').".into());
+        }
+        if raw[0] == UNCLOSED {
+            return Some("Unclosed heredoc, or a `<<` inside `((…))` that spans lines: the shell may read the rest as a heredoc body, so the guard cannot check it. End each heredoc with its delimiter line and keep `((…))` on one line.".into());
+        }
         for _ in 0..closing {
-            if let Some((dir, vars)) = scopes.pop() {
+            if let Some((dir, vars, was_lost, was_moved)) = scopes.pop() {
                 cwd = dir;
-                env = vars
+                env = vars;
+                lost = was_lost;
+                moved = was_moved
             }
         }
         if raw[0] == "(" {
-            scopes.push((cwd.clone(), env.clone()))
+            scopes.push((cwd.clone(), env.clone(), lost.clone(), moved.clone()))
         }
         closing = raw.iter().rev().take_while(|s| *s == ")").count();
         let words: Vec<String> = raw.iter().map(|x| unquote(x)).collect();
@@ -717,6 +1410,8 @@ fn inspect(
             }
         }
         for t in raw.iter().filter(|s| !s.starts_with('\'')) {
+            // Each `$(…)` body as the shell reads it, plus the innermost-parens guess read before.
+            nested.extend(subst_bodies(t).into_iter().map(String::from));
             nested.extend(
                 re!(r"\$\(([^()]*)\)")
                     .captures_iter(t)
@@ -767,7 +1462,10 @@ fn inspect(
         } else {
             first
         };
+        let mut full = first.as_str();
         let mut head = first.rsplit('/').next().unwrap();
+        let mut mlx_safe = false;
+        let mut via_xargs = false; // targets come from input the hook cannot see
         if matches!(head, "env" | "command" | "builtin")
             && let Some(i) = args
                 .iter()
@@ -779,6 +1477,7 @@ fn inspect(
                     .filter(|w| identity_var(w))
                     .map(|s| s.split('=').next().unwrap().into()),
             );
+            full = &args[i];
             head = args[i].rsplit('/').next().unwrap();
             args = &args[i + 1..];
         }
@@ -794,8 +1493,11 @@ fn inspect(
                 | "time"
                 | "caffeinate"
                 | "stdbuf"
+                | "mlx-safe"
         ) {
             let privileged = matches!(head, "sudo" | "doas");
+            mlx_safe |= head == "mlx-safe";
+            via_xargs |= head == "xargs";
             let mut i = 0;
             while let Some(a) = args.get(i) {
                 if matches!(
@@ -826,6 +1528,7 @@ fn inspect(
             let Some((next, rest)) = args.get(i..).and_then(|a| a.split_first()) else {
                 break;
             };
+            full = next;
             head = next.rsplit('/').next().unwrap();
             args = rest;
             if privileged && head == "rm" {
@@ -833,6 +1536,13 @@ fn inspect(
             }
         }
         let has = |s: &str| args.iter().any(|a| a == s);
+        // This command as written, `$(` and `)` rejoined: `cd $(dirname "$0")`.
+        let shown = || {
+            let text = raw[raw.len() - args.len() - 1..].join(" ");
+            re!(r"\$ \( ?")
+                .replace_all(&re!(r" \)").replace_all(&text, ")"), "$$(")
+                .into_owned()
+        };
         let inner = match head {
             "export" => {
                 env.extend(
@@ -848,17 +1558,49 @@ fn inspect(
                 }
                 None
             }
-            "cd" if !args.is_empty() => {
-                if let Ok(p) = cwd
-                    .join(ctx::expand_tilde(&expand(&args[0], cmd, session)))
-                    .canonicalize()
-                    && p.is_dir()
-                {
-                    cwd = p
+            "cd" | "pushd" | "popd" => {
+                moved = Some(shown());
+                // After a `cd` that did not resolve, `$PWD` and relative targets are unknown too;
+                // an empty `lost` never resolves.
+                let known = lost.is_none();
+                let unknown = |a: &String| if known { a.clone() } else { String::new() };
+                match (head, args.first()) {
+                    // Bare `cd` goes home; `pushd` and `popd` move along a stack the guard does not track.
+                    ("cd", None) => lost = Some("~".into()),
+                    ("pushd", Some(a)) => lost = Some(unknown(a)),
+                    ("pushd" | "popd", _) | (_, None) => lost = Some("-".into()),
+                    (_, Some(a)) => {
+                        let mut to = expand(a, cmd, session);
+                        if known {
+                            // `w=$PWD/app; cd "$w"`: PWD is the folder the shell is in at this point.
+                            to = re!(r"\$(?:\{PWD\}|PWD\b)")
+                                .replace_all(&to, cwd.to_string_lossy())
+                                .into_owned();
+                        }
+                        let target = ctx::expand_tilde(&to);
+                        match cwd.join(&target).canonicalize() {
+                            // With CDPATH set, a relative `cd x` may land in another folder named x.
+                            Ok(p)
+                                if p.is_dir()
+                                    && (known || target.is_absolute())
+                                    && (to.starts_with('/') || !cmd.contains("CDPATH")) =>
+                            {
+                                (cwd, lost) = (p, None)
+                            }
+                            _ => lost = Some(unknown(a)),
+                        }
+                    }
                 }
                 None
             }
-            "eval" => Some(args.join(" ")),
+            "eval" => {
+                let text = args.join(" ");
+                // `eval cd ..` moves the shell too; the folder is unknown from here on.
+                if re!(r"(?:^|[\s;&|(){}`])(?:cd|pushd|popd)(?:[\s;&|)}`]|$)").is_match(&text) {
+                    (lost, moved) = (Some(String::new()), Some(shown()))
+                }
+                Some(text)
+            }
             "runbg" if args.len() > 1 => Some(
                 args[1..]
                     .iter()
@@ -876,6 +1618,24 @@ fn inspect(
                 .join(" ")
         };
         match head {
+            "portless"
+                if args.len() > 1
+                    && !args[0].starts_with('-')
+                    && !matches!(
+                        args[0].as_str(),
+                        "proxy"
+                            | "service"
+                            | "get"
+                            | "alias"
+                            | "list"
+                            | "doctor"
+                            | "trust"
+                            | "clean"
+                            | "prune"
+                    ) =>
+            {
+                inner.push(quoted(&args[1..]))
+            }
             "find" => {
                 for (i, a) in args.iter().enumerate() {
                     if matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
@@ -950,7 +1710,6 @@ fn inspect(
                 .map(|w| w.to_ascii_lowercase())
                 .collect::<String>();
             let recursive = flags.contains('r') || has("--recursive");
-            let force = flags.contains('f') || has("--force");
             let mut targets: Vec<&str> = vec![];
             let mut redirect = false;
             for w in args {
@@ -975,17 +1734,83 @@ fn inspect(
                     }
                 }
             }
+            if recursive && via_xargs {
+                return Some("Recursive delete of paths read from input.".into());
+            }
+            let links = new_links(cmd, session);
             if recursive
-                && force
-                && targets.iter().any(|t| {
-                    (t.starts_with(['/', '~', '$'])
-                        || t.starts_with("..")
-                        || t.contains("/..")
-                        || matches!(*t, "*" | "." | "./" | "./*"))
-                        && !safe_target(t, cmd, session)
+                && let Some(t) = targets.iter().find(|t| {
+                    !unsafe_target(t, cmd, session)
+                        && moved_target(t, cmd, session, &cwd, lost.as_deref())
                 })
             {
-                return Some("Recursive force delete outside the project.".into());
+                return Some(moved_why(t, &cwd, lost.as_deref(), moved.as_deref()));
+            }
+            if recursive
+                && targets.iter().any(|t| {
+                    unsafe_target(t, cmd, session)
+                        || moved_target(t, cmd, session, &cwd, lost.as_deref())
+                        || [t.to_string(), expand(t, cmd, session)].iter().any(|t| {
+                            let t = t.trim_end_matches('/');
+                            links.iter().any(|(l, moved)| {
+                                t == l
+                                    || t.starts_with(&format!("{l}/"))
+                                    || t.ends_with(&format!("/{l}"))
+                                    || l.ends_with(&format!("/{t}"))
+                                    // Moved-in content is deleted with any folder that holds it.
+                                    || (*moved && l.starts_with(&format!("{t}/")))
+                            })
+                        })
+                })
+            {
+                return Some("Recursive delete outside the project.".into());
+            }
+        }
+        if head == "find" {
+            let exec_rm = args.iter().enumerate().any(|(i, a)| {
+                matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
+                    && args[i + 1..]
+                        .iter()
+                        .take_while(|x| *x != ";" && *x != "+")
+                        .any(|x| re!(r"(?:^|[\s/;&|(])(?:rm|unlink)(?:\s|$)").is_match(x))
+            });
+            if has("-delete") || exec_rm {
+                let opts = ["-H", "-L", "-P", "-E", "-X", "-s", "-x", "-d", "--"];
+                let mut start: Vec<&str> = vec![];
+                let mut it = args.iter();
+                while let Some(a) = it.next() {
+                    match a.as_str() {
+                        // BSD `find -f path`: the next word is a start path, whatever it looks like.
+                        "-f" => start.extend(it.next().map(String::as_str)),
+                        a if start.is_empty() && opts.contains(&a) => {}
+                        a if a.starts_with(['-', '(', '!']) => break,
+                        a => start.push(a),
+                    }
+                }
+                if start.is_empty() {
+                    start.push(".")
+                }
+                // `find . -name x -delete` picks within the project; a bare `.` deletes it all.
+                let picks = args.iter().any(|a| {
+                    re!(r"^-i?(?:name|path|wholename|regex)$|^-empty$|^-newer").is_match(a)
+                });
+                if let Some(t) = start.iter().find(|t| {
+                    !(!(picks && matches!(**t, "." | "./")) && unsafe_target(t, cmd, session))
+                        && moved_target(t, cmd, session, &cwd, lost.as_deref())
+                }) && !has("-L")
+                    && !has("-follow")
+                {
+                    return Some(moved_why(t, &cwd, lost.as_deref(), moved.as_deref()));
+                }
+                if has("-L")
+                    || has("-follow")
+                    || start.iter().any(|t| {
+                        (!(picks && matches!(*t, "." | "./")) && unsafe_target(t, cmd, session))
+                            || moved_target(t, cmd, session, &cwd, lost.as_deref())
+                    })
+                {
+                    return Some("Recursive delete outside the project.".into());
+                }
             }
         }
         let why = match head {
@@ -1009,12 +1834,117 @@ fn inspect(
             "dd" if args.iter().any(|s| s.starts_with("of=/dev/")) => {
                 Some("Destroys a disk or volume.")
             }
-            "mkfs" => Some("Destroys a disk or volume."),
-            "diskutil" if has("erase") || has("reformat") => Some("Destroys a disk or volume."),
+            h if h == "mkfs" || h.starts_with("mkfs.") || h.starts_with("newfs") => {
+                Some("Destroys a disk or volume.")
+            }
+            "diskutil"
+                if args.iter().any(|a| {
+                    let a = a.to_ascii_lowercase();
+                    a.starts_with("erase")
+                        || matches!(a.as_str(), "reformat" | "secureerase" | "zerodisk" | "randomdisk" | "partitiondisk")
+                }) =>
+            {
+                Some("Destroys a disk or volume.")
+            }
             "chmod"
-                if has("-R") && has("777") && args.iter().any(|s| s.starts_with(['/', '~'])) =>
+                if (has("--recursive")
+                    || args.iter().any(|a| !a.starts_with("--") && a.starts_with('-') && a.contains('R')))
+                    && args.iter().any(|a| re!(r"^(?:0?777|a\+rwx)$").is_match(a))
+                    && args.iter().any(|s| s.starts_with(['/', '~'])) =>
             {
                 Some("Recursive world-writable permissions at a root path.")
+            }
+            "pkill" => {
+                let mut has_f = false;
+                let mut seen_pat = false;
+                let mut trailing_flag = false;
+                let mut pats: Vec<&str> = Vec::new();
+                let mut i = 0;
+                while i < args.len() {
+                    let a = args[i].as_str();
+                    if a == "--" {
+                        pats.extend(args[i + 1..].iter().map(String::as_str));
+                        break;
+                    }
+                    if a.starts_with('-') && a.len() > 1 {
+                        if seen_pat {
+                            trailing_flag = true;
+                        }
+                        if a == "--full" || (!a.starts_with("--") && a.contains('f')) {
+                            has_f = true;
+                        }
+                        if matches!(
+                            a,
+                            "-u" | "-U" | "-g" | "-G" | "-P" | "-s" | "-t" | "-F" | "-signal"
+                        ) {
+                            i += 1;
+                        }
+                    } else {
+                        seen_pat = true;
+                        pats.push(a);
+                    }
+                    i += 1;
+                }
+                let broad_target = pats.iter().any(|p| {
+                    let lo = p.to_ascii_lowercase();
+                    let bare = lo.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
+                    matches!(
+                        bare,
+                        "node"
+                            | "vite"
+                            | "next"
+                            | "bun"
+                            | "python"
+                            | "python3"
+                            | "claude"
+                            | "codex"
+                            | "agy"
+                            | "chrome"
+                            | "chromium"
+                            | "brave"
+                            | "electron"
+                            | "t3"
+                            | "t3code"
+                            | "tsx"
+                            | "uvicorn"
+                            | "cargo"
+                            | "esbuild"
+                            | "webpack"
+                    ) || (has_f
+                        && (lo.len() < 8
+                            || re!(r"(?i)(?:^|\b)(?:claude|codex|agy|chrome|brave|electron|t3code|vite|node|python3?|bun)(?:\b|$)")
+                                .is_match(&lo)))
+                });
+                (trailing_flag || broad_target).then_some(
+                    "Broad pkill (or trailing flags after pattern on macOS) can kill live agent sessions, T3 Code, or browsers. Kill strictly by recorded PID (`kill <pid>`) or handle (`portless`/`runbg`).",
+                )
+            }
+            "killall"
+                if args.iter().any(|a| {
+                    !a.starts_with('-')
+                        && matches!(
+                            a.to_ascii_lowercase().as_str(),
+                            "node"
+                                | "vite"
+                                | "next"
+                                | "bun"
+                                | "python"
+                                | "python3"
+                                | "claude"
+                                | "codex"
+                                | "agy"
+                                | "chrome"
+                                | "google chrome"
+                                | "brave browser"
+                                | "electron"
+                                | "t3"
+                                | "t3code"
+                        )
+                }) =>
+            {
+                Some(
+                    "Broad killall can kill live agent sessions, T3 Code, or browsers. Kill strictly by recorded PID (`kill <pid>`) or handle (`portless`/`runbg`).",
+                )
             }
             "agy"
                 if args
@@ -1025,10 +1955,61 @@ fn inspect(
                     "agy --agent runs a custom agent billed at ~4x quota; omit --agent and pass role instructions in the prompt/rules.",
                 )
             }
+            "sysctl"
+                if args
+                    .iter()
+                    .any(|s| s.contains("iogpu.wired_limit") && s.contains('=')) =>
+            {
+                Some(
+                    "Changing iogpu.wired_limit_mb risks kernel panics on this 24 GB Mac; keep the capped LaunchDaemon limit.",
+                )
+            }
+            h if !mlx_safe && matches!(
+                h,
+                "mlx_lm"
+                    | "mlx-lm"
+                    | "mlx_vlm"
+                    | "mlx-vlm"
+                    | "fish-realtime"
+                    | "llama-server"
+                    | "llama-cli"
+            ) || h.starts_with("mlx_lm.")
+                || h.starts_with("mlx_vlm.") =>
+            {
+                Some(
+                    "Wrap MLX/Metal workloads with `mlx-safe <cmd>` so GPU memory is capped and single-flight locked.",
+                )
+            }
+            h if !mlx_safe && ((re!(r"^python[\d.]*$").is_match(h)
+                && !args
+                    .windows(2)
+                    .any(|w| w[0] == "-m" && matches!(w[1].as_str(), "pip" | "venv" | "py_compile")))
+                || (h == "uv" && has("run"))) =>
+            {
+                args.iter()
+                    .any(|a| {
+                        re!(r"(?i)(?:^|[\s/._-])mlx(?:_lm|_vlm|\.core|\b)|import\s+mlx").is_match(a)
+                    })
+                    .then_some(
+                        "Wrap MLX/Metal workloads with `mlx-safe <cmd>` so GPU memory is capped and single-flight locked.",
+                    )
+            }
             _ => None,
         };
         if let Some(s) = why {
             return Some(s.into());
+        }
+        if let Some(s) = skills::check(head, args) {
+            return Some(s.into());
+        }
+        if let Some(s) = deploy::check(
+            full,
+            head,
+            args,
+            &cwd,
+            lost.as_deref().zip(moved.as_deref()),
+        ) {
+            return Some(s);
         }
         if head == "git" {
             let mut bodies = body.borrow().clone();
@@ -1063,7 +2044,7 @@ fn inspect(
             return Some(s);
         }
         if head == "tee"
-            && let Some(s) = args.last().and_then(|s| protected_write(s))
+            && let Some(s) = args.iter().find_map(|s| protected_write(s))
         {
             return Some(s);
         }
@@ -1119,9 +2100,10 @@ pub fn check(payload: &Value) -> GuardAction {
             .join(" "),
         _ => return GuardAction::Allow,
     };
-    if cmd.trim().is_empty() || has_escape(&cmd) {
+    if cmd.trim().is_empty() {
         return GuardAction::Allow;
     }
+    let escaped = has_escape(&cmd);
     let session = payload["cwd"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -1139,6 +2121,36 @@ pub fn check(payload: &Value) -> GuardAction {
     let Some(why) = inspect(&cmd, 0, &session, cwd, env) else {
         return GuardAction::Allow;
     };
+    let skill = why == skills::WHY || (escaped && skills::mentioned(&cmd));
+    if skill {
+        ctx::log_decision(
+            "safebash",
+            "deny",
+            "skill-install",
+            Some(payload),
+            None,
+            None,
+        );
+        ctx::notify("nope blocked a skill install", skills::WHY);
+        return GuardAction::block(format!(
+            "BLOCKED by nope: {}\nGive the user the source repo and the exact command to run in their own terminal. '# nope-ok' does not lift this.",
+            skills::WHY
+        ));
+    }
+    let dirty_deploy = why.starts_with(deploy::PREFIX);
+    if escaped {
+        if dirty_deploy {
+            ctx::log_decision(
+                "safebash",
+                "allow",
+                "dirty-deploy-override",
+                Some(payload),
+                None,
+                None,
+            );
+        }
+        return GuardAction::Allow;
+    }
     let large = why.starts_with("BLOCKED by nope:");
     let protected = why.starts_with("In-place write to ");
     ctx::log_decision(
@@ -1148,6 +2160,8 @@ pub fn check(payload: &Value) -> GuardAction {
             "large-read"
         } else if protected {
             "protected-write"
+        } else if dirty_deploy {
+            "dirty-deploy"
         } else {
             "unsafe-shell"
         },
@@ -1166,6 +2180,11 @@ pub fn check(payload: &Value) -> GuardAction {
     } else {
         cmd
     };
+    if dirty_deploy {
+        return GuardAction::block(format!(
+            "BLOCKED by nope: {why}\nCommand: {trimmed}\nOnly if the user approved shipping this exact uncommitted code, re-run it with '# nope-ok' appended; the override is logged."
+        ));
+    }
     GuardAction::block(format!(
         "BLOCKED by nope: {why}\nCommand: {trimmed}\nDo the reversible version instead, or ask me to run it myself. If it is genuinely intended, re-run it with '# nope-ok' appended and I will allow it."
     ))

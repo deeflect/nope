@@ -25,7 +25,16 @@ pub(super) fn checked_input(
     ev: HookEvent,
     raw: &str,
 ) -> Result<(Value, Option<Value>), String> {
-    let rewrite = if ev == HookEvent::PreToolUse {
+    // Cursor's beforeShellExecution carries the command outside tool_input; check it as a Shell call.
+    // Unparseable input becomes an empty payload, which privacy denies as malformed.
+    let shell = (ev == HookEvent::BeforeShell).then(|| {
+        serde_json::from_str::<Value>(raw).map_or_else(
+            |_| String::new(),
+            |v| json!({"tool_name":"Shell","tool_input":{"command":v["command"]}}).to_string(),
+        )
+    });
+    let rewrite = if matches!(ev, HookEvent::PreToolUse | HookEvent::BeforeShell) {
+        let raw = shell.as_deref().unwrap_or(raw);
         match std::panic::catch_unwind(|| privacy::check_pre_tool(h, raw)) {
             Ok(PrivacyOutcome::Allow) => None,
             Ok(PrivacyOutcome::Deny { reason }) => return Err(reason),
@@ -153,7 +162,11 @@ pub(super) fn run_native(h: Harness, ev: HookEvent) -> u8 {
             if h == Harness::Claude {
                 actions.push(prompt::check_kick(&p));
             }
-            actions.extend([prompt::check_dump(&p), prompt::check_tail(&p)]);
+            actions.extend([
+                prompt::check_dump(&p),
+                prompt::check_tail(&p),
+                prompt::check_translate(&p, h),
+            ]);
             if h == Harness::Claude {
                 actions.push(quota::trip_hook(&p));
             }
@@ -219,6 +232,9 @@ pub(super) fn run_native(h: Harness, ev: HookEvent) -> u8 {
     } else {
         let mut out = json!({"hookEventName":format!("{ev:?}")});
         if let Some(value) = updated {
+            if h == Harness::Codex {
+                out["permissionDecision"] = json!("allow");
+            }
             out["updatedInput"] = value;
         }
         if let Some(s) = context {

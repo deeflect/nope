@@ -10,6 +10,7 @@ fn print_usage() {
          \n\
          Commands:\n\
          \x20 hook <claude|codex|cursor|agy> <event>   Run unified hook pipeline for one harness event\n\
+         \x20 verify <check> [args...]                 Run a check and record its exit against the current tree\n\
          \x20 privacy <claude|codex|cursor|agy|redact> Run standalone privacy guard / redactor\n\
          \x20 statusline                               Render 2-line Claude Code status bar\n\
          \x20 install [--apply] [--claude-path ...]    Wire single-entry hooks across all 4 harnesses\n\
@@ -43,6 +44,7 @@ fn main() -> ExitCode {
             let code = harness::run_cli(h, ev, &args[3..]);
             ExitCode::from(code)
         }
+        "verify" => ExitCode::from(guards::verify::run_check(&args[1..]) as u8),
         "privacy" => {
             let code = guards::privacy::run_cli(&args[1..]);
             ExitCode::from(code)

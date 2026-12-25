@@ -58,12 +58,29 @@ pub fn expand_tilde(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// Read `NOPE_*`, falling back to the legacy `AGENT_GUARD_*` name.
+/// Read `NOPE_*`, falling back to the legacy `AGENT_GUARD_*` name, then `<nope dir>/config.env`.
 pub fn env_var(name: &str) -> Result<String, std::env::VarError> {
     std::env::var(name).or_else(|e| match name.strip_prefix("NOPE_") {
-        Some(rest) => std::env::var(format!("AGENT_GUARD_{rest}")),
+        Some(rest) => std::env::var(format!("AGENT_GUARD_{rest}"))
+            .or_else(|_| config_var(name).ok_or(e)),
         None => Err(e),
     })
+}
+
+/// `KEY=VALUE` lines, so personal guards work in every harness without exporting env.
+fn config_var(name: &str) -> Option<String> {
+    let dir = std::env::var("NOPE_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map_or_else(|| home_dir().join(".nope"), |v| expand_tilde(&v));
+    std::fs::read_to_string(dir.join("config.env"))
+        .ok()?
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.strip_prefix("export ").unwrap_or(l).split_once('='))
+        .find(|(k, _)| k.trim() == name)
+        .map(|(_, v)| v.trim().trim_matches('"').to_string())
 }
 
 /// True when text carries the `nope-ok` override (or legacy `agent-guard-ok`).
@@ -123,9 +140,41 @@ pub fn is_headless() -> bool {
 }
 
 /// True inside a T3 Code thread (where blocking Stop hooks double-post streamed UI replies).
-pub fn in_t3_code() -> bool {
-    std::env::var("T3CODE_THREAD_ID").is_ok_and(|s| !s.trim().is_empty())
-        && env_var("NOPE_STOP_BLOCK").ok().as_deref() != Some("1")
+pub fn in_t3_code(p: &Value) -> bool {
+    if env_var("NOPE_STOP_BLOCK").ok().as_deref() == Some("1") {
+        return false;
+    }
+    if std::env::var("T3CODE_THREAD_ID").is_ok_and(|s| !s.trim().is_empty()) {
+        return true;
+    }
+    // Codex puts the T3 thread marker on shells, not necessarily on the hook process.
+    let Some(path) = transcript_path(p) else {
+        return false;
+    };
+    if !path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("rollout-"))
+    {
+        return false;
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut line = String::new();
+    if BufReader::new(file.take(256 * 1024))
+        .read_line(&mut line)
+        .is_err()
+    {
+        return false;
+    }
+    let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+        return false;
+    };
+    let meta = &entry["payload"];
+    entry["type"] == "session_meta"
+        && meta["originator"] == "T3 Code"
+        && (meta["id"] == session_id(p) || meta["session_id"] == session_id(p))
 }
 
 pub fn dig_str<'a>(payload: &'a Value, keys: &[&str], depth: usize) -> Option<&'a str> {

@@ -164,7 +164,7 @@ fn gc(args: &[String]) -> Result<()> {
     let removed = db.force_gc()?;
     let conn = Connection::open(StateDb::db_path(&dir))?;
     conn.busy_timeout(std::time::Duration::from_millis(2000))?;
-    match conn.execute_batch("VACUUM") {
+    match conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM") {
         Ok(()) => println!("SQLite vacuumed; {removed} expired keys removed."),
         Err(e) => eprintln!("gc warning: VACUUM skipped ({e}); {removed} expired keys removed."),
     }

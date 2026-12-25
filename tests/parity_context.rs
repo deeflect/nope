@@ -414,8 +414,77 @@ case!(delegate_routing_and_wrapped_arguments, |_root| {
     assert_eq!(delegate_hook(&p, Harness::Agy), GuardAction::Allow);
     assert_eq!(logs().last().unwrap()["quota"]["override"], true);
     let mut f = delegate("claudeAgent", "claude-fable-5-2");
+    assert!(
+        deny(delegate_hook(&f, Harness::Claude)).contains("target.options={'effort': 'medium'}")
+    );
+    f["tool_input"]["target"]["options"] = json!({"effort":"medium"});
+    assert_eq!(delegate_hook(&f, Harness::Claude), GuardAction::Allow);
     f["tool_input"]["target"]["options"] = json!({"effort":"high"});
     assert!(deny(delegate_hook(&f, Harness::Claude)).contains("medium"));
+});
+case!(cursor_plan_and_pool_routing, |root| {
+    let t = timestamp();
+    let trace = root.join(".local/share/harness-trace/t3-events.ndjson");
+    let cursor = |left| {
+        trace_event(
+            "cursor",
+            t,
+            json!([
+                {"id":"autoPercentUsed","leftPercent":left,"resetsAt":t+600.},
+                {"id":"totalPercentUsed","leftPercent":80,"resetsAt":t+600.},
+                {"id":"apiPercentUsed","leftPercent":0,"resetsAt":t+600.}
+            ]),
+        )
+        .to_string()
+    };
+    put(&trace, cursor(47));
+    let mut call = json!({"tool_name":"mcp__t3-code__delegate_task","tool_input":{
+        "task":"review","target":{"providerInstanceId":"cursor","model":"gemini-4-neon","options":{"reasoning_effort":"high"}}
+    }});
+    for h in [
+        Harness::Codex,
+        Harness::Claude,
+        Harness::Agy,
+        Harness::Cursor,
+    ] {
+        assert!(deny(delegate_hook(&call, h)).contains("antigravity"));
+        assert!(
+            deny(delegate_hook(&delegate("cursor", "claude-opus-5-5"), h)).contains("grok-4.7")
+        );
+        assert_eq!(
+            delegate_hook(&delegate("antigravity", "gemini-4-neon"), h),
+            GuardAction::Allow
+        );
+    }
+    call["tool_input"]["target"]
+        .as_object_mut()
+        .unwrap()
+        .remove("model");
+    assert!(delegate_hook(&call, Harness::Claude).is_block());
+    let grok = delegate("cursor", "grok-4.7");
+    assert_eq!(delegate_hook(&grok, Harness::Claude), GuardAction::Allow);
+    let advice = context(session_advisor(&json!({})));
+    assert!(advice.contains("cursor/grok-4.7 only 47%"), "{advice}");
+    put(&trace, cursor(2));
+    assert!(deny(delegate_hook(&grok, Harness::Codex)).contains("exhausted"));
+    assert!(is_t3_delegate_tool("t3-code-direct.delegate_task"));
+    assert!(!is_t3_delegate_tool("other.delegate_task"));
+});
+case!(advisor_respects_all_go_windows, |root| {
+    let t = timestamp();
+    put(
+        root.join(".local/share/harness-trace/t3-events.ndjson"),
+        trace_event(
+            "opencode",
+            t,
+            json!([{"id":"go_monthly","leftPercent":0,"resetsAt":t+86400.},
+               {"id":"go_weekly","leftPercent":100,"resetsAt":t+3600.}]),
+        )
+        .to_string(),
+    );
+    let advice = context(session_advisor(&json!({})));
+    assert!(advice.contains("OpenCode Go Monthly EXHAUSTED"));
+    assert!(!advice.contains("Expiring soon"), "{advice}");
 });
 case!(cooldown_and_cursor_recovery, |root| {
     let msg = context(trip_hook(
@@ -429,13 +498,14 @@ case!(cooldown_and_cursor_recovery, |root| {
         ))
         .contains("Third-party quota reached")
     );
-    let opus = delegate("cursor", "claude-opus-5-5");
+    let mut opus = delegate("cursor", "claude-opus-5-5");
+    opus["tool_input"]["target"]["providerInstanceId"] = json!("secondary");
     assert!(
         detect_and_record_quota_trip(
             "Cursor Opus is excluded from your weekly usage",
             None,
             None,
-            None
+            Some("secondary")
         )
         .is_some()
     );
@@ -449,7 +519,7 @@ case!(cooldown_and_cursor_recovery, |root| {
             "Cursor Opus is now included in your weekly usage",
             None,
             None,
-            None
+            Some("secondary")
         )
         .is_none()
     );
@@ -459,7 +529,7 @@ case!(cooldown_and_cursor_recovery, |root| {
             "Review Cursor Opus \x60not included in your weekly usage\x60",
             None,
             None,
-            None
+            Some("secondary")
         )
         .is_none()
     );
@@ -498,6 +568,11 @@ case!(advisor_credits_and_attention, |root| {
     assert!(s.contains("Colab 1,168 CU"));
     assert_eq!(s.matches("Expiring soon:").count(), 2);
     assert!(s.contains("cursor:main (login)"));
+    put(state().join("cf-gateway-usage.json"),json!({"month":chrono::Utc::now().format("%Y-%m").to_string(),"providers":{"anthropic":12374,"openai":0}}).to_string());
+    assert!(
+        context(session_advisor(&json!({})))
+            .contains("Claude 12,374 reqs, OpenAI 0 reqs, Google cost unknown")
+    );
     put(state().join("cf-gateway-usage.json"),json!({"month":chrono::Utc::now().format("%Y-%m").to_string(),"providers":{"anthropic":{"cost":12.40,"cap":150}}}).to_string());
     assert!(context(session_advisor(&json!({}))).contains("Claude $12.40/$150 ($138 left)"));
     let out = Command::new(env!("CARGO_BIN_EXE_nope"))
@@ -512,6 +587,29 @@ case!(advisor_credits_and_attention, |root| {
             .unwrap()
             .contains(" via /opt/example/client")
     );
+});
+case!(advisor_conserves_codex_when_claude_and_agy_fuller, |_root| {
+    let t = timestamp();
+    put(
+        state().join("quota-cache.json"),
+        json!({"accounts":{
+            "codex:main":{"active":true,"windows":[{"label":"7d","left":51,"resets_at":t+432000.}]},
+            "antigravity:Signed in":{"active":true,"windows":[
+                {"label":"Gemini 7d","left":89,"resets_at":t+324000.},
+                {"label":"Claude+GPT 7d","left":73,"resets_at":t+576000.}
+            ]},
+            "claude:main":{"active":true,"windows":[
+                {"label":"7d","left":86,"resets_at":t+396000.},
+                {"label":"Fable 7d","left":85,"resets_at":t+396000.}
+            ]}
+        }})
+        .to_string(),
+    );
+    let advice = context(session_advisor(&json!({})));
+    assert!(advice.contains("Codex 7d 51% left — conserve for visual"), "{advice}");
+    assert!(!advice.contains("codex/gpt-6.3-astra"), "{advice}");
+    assert!(advice.contains("AGY Gemini 7d 89% left — plenty of headroom"), "{advice}");
+    assert!(advice.contains("Claude 7d 86% / Fable 85% left — plenty of headroom"), "{advice}");
 });
 case!(statusline_widths_and_colors, |root| {
     put(
@@ -786,4 +884,45 @@ case!(openrouter_gateway_not_blocked_by_opencode_go, |root| {
         }
     });
     assert_eq!(delegate_hook(&or_call, Harness::Claude), GuardAction::Allow);
+});
+
+case!(scheduled_prompts_skip_translator, |_root| {
+    use std::net::TcpListener;
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    unsafe {
+        std::env::set_var(
+            "NOPE_TRANSLATOR_ADDR",
+            server.local_addr().unwrap().to_string(),
+        )
+    };
+    for text in [
+        " [T3 Code: scheduled task] run checks",
+        "[T3 Code: scheduled] <user_request>run checks</user_request>",
+    ] {
+        assert_eq!(
+            check_translate(&json!({"prompt":text}), Harness::Codex),
+            GuardAction::Allow
+        );
+        assert_eq!(
+            server.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+});
+
+case!(personal_guard_settings_load_from_config_env, |root| {
+    assert!(ctx::env_var("NOPE_DESIGN_REQUIRED_TERMS").is_err());
+    fs::create_dir_all(root.join(".nope")).unwrap();
+    fs::write(
+        root.join(".nope/config.env"),
+        "# personal guards\nexport NOPE_DESIGN_REQUIRED_TERMS=\"/design,figma\"\nNOPE_AI_CLIENT=ai.py\n",
+    )
+    .unwrap();
+    assert_eq!(
+        ctx::env_var("NOPE_DESIGN_REQUIRED_TERMS").as_deref(),
+        Ok("/design,figma")
+    );
+    assert_eq!(ctx::env_var("NOPE_AI_CLIENT").as_deref(), Ok("ai.py"));
+    assert!(ctx::env_var("NOPE_ALT_GIT_EMAIL").is_err());
 });
