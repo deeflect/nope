@@ -1268,9 +1268,71 @@ fn inspect_git(
         {
             "Discards all local modifications. Stash your changes first."
         }
+        "worktree" if bad_worktree_add(opts, cwd) => {
+            "Put manual worktrees in /Volumes/dee/Coding/.worktrees/<repo>-<slug> (never sibling or nested repo folders), and remove them with `git worktree remove` after merging."
+        }
         _ => return None,
     };
     Some(why.into())
+}
+
+fn bad_worktree_add(opts: &[String], cwd: &Path) -> bool {
+    if opts.first().map(String::as_str) != Some("add") {
+        return false;
+    }
+    let mut i = 1;
+    let mut after_dd = false;
+    let mut target: Option<&str> = None;
+    while i < opts.len() {
+        let a = opts[i].as_str();
+        if !after_dd {
+            if a == "--" {
+                after_dd = true;
+                i += 1;
+                continue;
+            }
+            if matches!(a, "-b" | "-B" | "--reason") {
+                i += 2;
+                continue;
+            }
+            if a.starts_with('-') {
+                i += 1;
+                continue;
+            }
+        }
+        target = Some(a);
+        break;
+    }
+    let Some(raw) = target else { return false };
+    let expanded = ctx::expand_tilde(raw);
+    let joined = if expanded.is_absolute() {
+        expanded
+    } else {
+        cwd.join(expanded)
+    };
+    let mut norm = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::Prefix(pr) => norm.push(pr.as_os_str()),
+            std::path::Component::RootDir => norm.push("/"),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                norm.pop();
+            }
+            std::path::Component::Normal(c) => norm.push(c),
+        }
+    }
+    let s = norm.to_string_lossy();
+    let t3_home = ctx::expand_tilde("~/.t3/worktrees");
+    let t3_home_s = format!("{}/", t3_home.to_string_lossy().trim_end_matches('/'));
+    let allowed = s.starts_with("/Volumes/dee/Coding/.worktrees/")
+        || s.starts_with("/Volumes/dee/.offload/t3/worktrees/")
+        || s.starts_with(&t3_home_s)
+        || s.starts_with("/tmp/")
+        || s.starts_with("/private/tmp/")
+        || s.starts_with("/var/folders/")
+        || s.starts_with("/private/var/folders/");
+    !allowed
 }
 
 /// `$(…)` / backtick bodies that only decode or print text, replaced by their output, so

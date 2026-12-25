@@ -453,6 +453,9 @@ fn dirty(dir: &Path, specs: &[String], lost: Option<(&str, &str)>) -> Option<Str
                     | ".cloudflare"
                     | ".vercel"
                     | ".astro"
+                    | ".maintain"
+                    | ".craft"
+                    | ".hyperframes"
             )
         }) && !p.ends_with(".tsbuildinfo")
             && !p.contains(".claude/worktrees/")
@@ -474,7 +477,7 @@ fn dirty(dir: &Path, specs: &[String], lost: Option<(&str, &str)>) -> Option<Str
         )
     });
     Some(format!(
-        "{PREFIX}: {} uncommitted path(s) in {shown}{unknown}: {}{more}. Commit it on a branch, or deploy from a clean worktree of the release branch.",
+        "{PREFIX}: {} uncommitted path(s) in {shown}{unknown}: {}{more}. Commit it on a branch, or deploy from a clean worktree of the release branch in /Volumes/dee/Coding/.worktrees/ (then merge back into main/master and git worktree remove it).",
         paths.len(),
         paths[..paths.len().min(5)].join(", ")
     ))

@@ -2126,3 +2126,44 @@ fn skill_installs() {
         ],
     );
 }
+
+#[test]
+fn worktree_add_location_guard() {
+    if !isolated("worktree_add_location_guard") {
+        return;
+    }
+    let cwd = "/Volumes/dee/Coding/nope";
+    cases(
+        cwd,
+        true,
+        &[
+            "git worktree add ../nope-wt-foo -b fix/foo",
+            "git worktree add -b fix/foo ../nope-wt-foo main",
+            "git worktree add .worktrees/foo",
+            "git worktree add /Volumes/dee/Coding/nope-wt-foo",
+            "git worktree add /Volumes/dee/Coding/bets/app-wt-fix -b fix/x",
+        ],
+    );
+    cases(
+        cwd,
+        false,
+        &[
+            "git worktree add /Volumes/dee/Coding/.worktrees/nope-foo -b fix/foo",
+            "git worktree add -b fix/foo /Volumes/dee/Coding/.worktrees/nope-foo main",
+            "git worktree add /Volumes/dee/.offload/t3/worktrees/proj/t3-1",
+            "git worktree add /tmp/wt-scratch -b test/x",
+            "git worktree list",
+            "git worktree remove ../nope-wt-foo",
+            "git worktree prune",
+            "git worktree add ../nope-wt-foo # nope-ok",
+        ],
+    );
+    // Tool audit folders (.maintain/, .craft/, .hyperframes/) must not trigger dirty-deploy blocks.
+    let (_t, c, _d, _) = repos();
+    for dir in [".maintain", ".craft", ".hyperframes"] {
+        let p = Path::new(&c).join(dir);
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("artifact.json"), "{}").unwrap();
+    }
+    cases(&c, false, &["cf deploy", "wrangler deploy"]);
+}
