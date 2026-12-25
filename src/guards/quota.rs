@@ -568,7 +568,7 @@ fn quota_reason(
         "agy"|"antigravity" if mdl.contains("gemini") || matches!(mdl, "neon" | "carbon" | "helium" | "hydrogen")=>(AGY,&["Gemini 5h","Gemini 7d"],"codex or claudeAgent"),
         "opencode"|"opencode-go" if !instance.unwrap_or("").to_ascii_lowercase().contains("openrouter") && !mdl.starts_with("openrouter") =>("opencode:go",&["Go 5h","Go 7d","Go Monthly"],"cursor (grok-4.7), codex, or native research"),
         "codex"=>("codex:main",&["5h","7d"],"claudeAgent or antigravity"),
-        "claude"|"claudeagent"=>(CLAUDE,if mdl.contains("fable"){&["5h","Fable 7d"]}else{&["5h","7d"]},"antigravity (if Claude+GPT has headroom) or codex"),
+        "claude"|"claudeagent"=>(CLAUDE,if mdl.contains("fable"){&["5h","7d","Fable 7d"]}else{&["5h","7d"]},"antigravity (if Claude+GPT has headroom) or codex"),
         "cursor"=>(cursor.as_str(),if mdl.starts_with("claude-opus-"){&["Opus 7d"]}else{&["7d"]},"codex or claudeAgent"),_=>return None
     };
     let t = now();
@@ -715,7 +715,6 @@ pub fn evaluate_delegate(p: &Value, h: Harness) -> (Option<String>, Value) {
     let model = model.trim();
     let mdl = model.to_lowercase();
     let opts = json_arg(&target["options"]);
-    let effort = arg(&opts["effort"]).trim().to_lowercase();
     let reasoning = arg(&opts["reasoningEffort"]).trim().to_lowercase();
     let mut evidence = json!({"state":"unchecked"});
     let drv = if instance == "cursor" { "cursor" } else { &drv };
@@ -723,8 +722,8 @@ pub fn evaluate_delegate(p: &Value, h: Harness) -> (Option<String>, Value) {
     let reason = if bypass {
         evidence["override"] = json!(true);
         None
-    } else if mdl.contains("fable") && effort != "medium" {
-        Some("BLOCKED by nope (routing): pass target.options={'effort': 'medium'} explicitly on Fable 5.2 (include 'nope-ok' in task to override).".into())
+    } else if mdl.contains("fable") {
+        Some("BLOCKED by nope (routing): do not route to Fable — it consumes global Claude 7d usage and claude-opus-5-6 (effort: 'medium' default, 'high' for hard/audit) outperforms it. Use claude-opus-5-6 instead (include 'nope-ok' in task to override).".into())
     } else if drv == "codex"
         && (mdl.contains("gpt-6.3-astra")
             || mdl.contains("gpt-6.2-astra")
@@ -1014,11 +1013,7 @@ pub fn session_advisor(_: &Value) -> GuardAction {
         get("antigravity", "Claude+GPT 5h"),
     );
     let (c, c5) = (get("codex:main", "7d"), get("codex:main", "5h"));
-    let (cl, cl5, fable) = (
-        get(CLAUDE, "7d"),
-        get(CLAUDE, "5h"),
-        get(CLAUDE, "Fable 7d"),
-    );
+    let (cl, cl5) = (get(CLAUDE, "7d"), get(CLAUDE, "5h"));
     let cursor = get("cursor:main", "7d").or_else(|| get("cursor:main", "Monthly"));
     let oc = ["Monthly", "7d", "5h"].map(|w| (w, get("opencode:go", &format!("Go {w}"))));
     let oc_live = oc.iter().any(|(_, p)| p.is_some());
@@ -1073,14 +1068,11 @@ pub fn session_advisor(_: &Value) -> GuardAction {
         pools.push(p.format("claude 5h"))
     }
     if let Some(w) = cl {
-        let fable = fable
-            .map(|p| format!(" / Fable {:.0}%", p.left))
-            .unwrap_or_default();
         pools.push(if let Some(s) = cl5.filter(|p| p.exhausted()) {
-            format!("{} / 7d {:.0}%{fable}", s.format("claude 5h"), w.left)
+            format!("{} / 7d {:.0}%", s.format("claude 5h"), w.left)
         } else {
             format!(
-                "claude 7d {:.0}%{fable}{}",
+                "claude 7d {:.0}%{}",
                 w.left,
                 w.rem
                     .filter(|r| *r > 0.)
@@ -1155,19 +1147,10 @@ pub fn session_advisor(_: &Value) -> GuardAction {
     }
     if let Some(p) = cl5.filter(|p| p.exhausted()) {
         routes.push(p.alert("Claude 5h", "avoid claudeAgent until reset"))
-    } else if let (Some(p), Some(f)) = (cl, fable)
-        && f.left >= p.left + 15.
-        && f.left >= 40.
-    {
-        routes.push(format!(
-            "claude:main Fable 7d: {:.0}% left vs {:.0}% general 7d — separate fuller bucket",
-            f.left, p.left
-        ))
-    } else if let Some(p) = cl.filter(|p| !p.exhausted() && p.left >= 75.) {
-        let fable_part = fable
-            .map(|f| format!(" / Fable {:.0}%", f.left))
-            .unwrap_or_default();
-        routes.push(format!("Claude 7d {:.0}%{fable_part} left — plenty of headroom for coding, data pipelines, refactors & reviews (claudeAgent/claude-opus-5-6: high for hard/new work, medium for coding, low for small jobs)",p.left))
+    } else if let Some(p) = cl.filter(|p| p.exhausted()) {
+        routes.push(p.alert("Claude 7d", "avoid claudeAgent until reset"))
+    } else if let Some(p) = cl.filter(|p| p.left >= 75.) {
+        routes.push(format!("Claude 7d {:.0}% left — plenty of headroom for coding, data pipelines, refactors & reviews (claudeAgent/claude-opus-5-6: high for hard/new work, medium for coding, low for small jobs)",p.left))
     }
     const SIMPLE: &str = "strictly zero-risk simple/mechanical read-only tasks ONLY (bulk URL/doc collection, file inventory, plain summaries); never code, logic, or error-prone extraction";
     if let Some((label, p)) = oc_out {

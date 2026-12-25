@@ -414,13 +414,11 @@ case!(delegate_routing_and_wrapped_arguments, |_root| {
     assert_eq!(delegate_hook(&p, Harness::Agy), GuardAction::Allow);
     assert_eq!(logs().last().unwrap()["quota"]["override"], true);
     let mut f = delegate("claudeAgent", "claude-fable-5-2");
-    assert!(
-        deny(delegate_hook(&f, Harness::Claude)).contains("target.options={'effort': 'medium'}")
-    );
+    assert!(deny(delegate_hook(&f, Harness::Claude)).contains("claude-opus-5-6"));
     f["tool_input"]["target"]["options"] = json!({"effort":"medium"});
+    assert!(deny(delegate_hook(&f, Harness::Claude)).contains("claude-opus-5-6"));
+    f["tool_input"]["task"] = json!("nope-ok");
     assert_eq!(delegate_hook(&f, Harness::Claude), GuardAction::Allow);
-    f["tool_input"]["target"]["options"] = json!({"effort":"high"});
-    assert!(deny(delegate_hook(&f, Harness::Claude)).contains("medium"));
 });
 case!(cursor_plan_and_pool_routing, |root| {
     let t = timestamp();
@@ -609,7 +607,22 @@ case!(advisor_conserves_codex_when_claude_and_agy_fuller, |_root| {
     assert!(advice.contains("Codex 7d 51% left — conserve for visual"), "{advice}");
     assert!(!advice.contains("codex/gpt-6.3-astra"), "{advice}");
     assert!(advice.contains("AGY Gemini 7d 89% left — plenty of headroom"), "{advice}");
-    assert!(advice.contains("Claude 7d 86% / Fable 85% left — plenty of headroom"), "{advice}");
+    assert!(advice.contains("Claude 7d 86% left — plenty of headroom"), "{advice}");
+    assert!(!advice.contains("Fable"), "{advice}");
+    put(
+        state().join("quota-cache.json"),
+        json!({"accounts":{
+            "claude:main":{"active":true,"windows":[
+                {"label":"7d","left":21,"resets_at":t+216000.},
+                {"label":"Fable 7d","left":99,"resets_at":t+216000.}
+            ]}
+        }})
+        .to_string(),
+    );
+    let low_claude = context(session_advisor(&json!({})));
+    assert!(low_claude.contains("claude 7d 21%"), "{low_claude}");
+    assert!(!low_claude.contains("Fable"), "{low_claude}");
+    assert!(!low_claude.contains("separate fuller bucket"), "{low_claude}");
 });
 case!(statusline_widths_and_colors, |root| {
     put(
