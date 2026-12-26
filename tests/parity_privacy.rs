@@ -16,6 +16,7 @@ fn invoke(dir: &Path, mode: &str, input: &str) -> (i32, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_nope"))
         .args(["privacy", mode])
         .env("NOPE_DIR", dir)
+        .env_remove("NOPE_STATE_DIR")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

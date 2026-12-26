@@ -52,6 +52,10 @@ fn isolated(name: &str) -> bool {
     false
 }
 fn action(cmd: &str, cwd: &str) -> GuardAction {
+    assert!(
+        env::var_os("SAFEBASH_TEST").is_some(),
+        "use isolated() before writing guard decisions"
+    );
     safebash::check(&json!({"tool_name":"Bash","cwd":cwd,"tool_input":{"command":cmd}}))
 }
 fn cases(cwd: &str, deny: bool, cmds: &[&str]) {
@@ -1985,6 +1989,9 @@ fn eval_cd_and_moved_delete_messages() {
 
 #[test]
 fn review12_literals_case_and_zsh_expansions() {
+    if !isolated("review12_literals_case_and_zsh_expansions") {
+        return;
+    }
     let p = "/Volumes/x/proj";
     cases(
         p,
@@ -2017,6 +2024,9 @@ fn review12_literals_case_and_zsh_expansions() {
 
 #[test]
 fn review13_arrays_and_unreadable_literals() {
+    if !isolated("review13_arrays_and_unreadable_literals") {
+        return;
+    }
     let p = "/Volumes/x/proj";
     cases(
         p,
@@ -2045,6 +2055,9 @@ fn review13_arrays_and_unreadable_literals() {
 
 #[test]
 fn review14_unreadable_literals_keep_joined_words() {
+    if !isolated("review14_unreadable_literals_keep_joined_words") {
+        return;
+    }
     let p = "/Volumes/x/proj";
     cases(
         p,
