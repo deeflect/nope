@@ -91,7 +91,7 @@ Add exact strings to `~/.nope/privacy/config.json` to recognize private identifi
 | --- | --- |
 | `NOPE_POLICY_FILE` | Optional model-routing policy JSON (defaults to `~/.nope/policy.json` when present; see [`policy.example.json`](policy.example.json)). Without a policy file, `nope` enforces only generic pool-exhaustion checks (≤2%). |
 | `NOPE_WORKTREE_ROOTS` | Optional colon-separated root directories enforced for `git worktree add` (and cited in dirty-deploy hints). When unset, normal worktree paths are allowed while system/home root directories remain protected. |
-| `NOPE_DEPLOY_COMMANDS` | Optional comma-separated command patterns (supports `*` wildcards, for example `my-cli deploy,site_release.py deploy`) checked by the dirty-deploy guard alongside built-in cloud/package deployers. |
+| `NOPE_DEPLOY_COMMANDS` | Optional comma-separated command patterns (supports `*` wildcards, for example `my-cli deploy,release.sh deploy`) checked by the dirty-deploy guard alongside built-in cloud/package deployers. |
 | `NOPE_MEMKA_URL` | Optional `memka` hint endpoint (`POST`, default `http://127.0.0.1:8001/hint`, `off` to disable; 25 ms connect / 60 ms total timeout), falling back to `~/.nope/state/bm-index.json` only when unreachable. |
 | `NOPE_MEMORY_HINT` | Static reminder text to include at session start, or `0` to disable `<memory-hints>` entirely. |
 | `NOPE_MEMNIGHTLY_CMD` | Optional command spawned detached at session start when nightly memory state is stale. Never auto-spawned when unset. |
