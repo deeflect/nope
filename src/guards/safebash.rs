@@ -662,7 +662,9 @@ fn expand(tok: &str, cmd: &str, session: &Path) -> String {
         }
     }
     // `${X:=…}`, zsh `${X::=…}` and `X[i]=…` set X too, and TMPDIR or PWD as well.
-    for c in re!(r"\$\{([A-Za-z_]\w*):{0,2}=|(?:^|[\s;&(])([A-Za-z_]\w*)\[[^\]\s]*\]\+?=").captures_iter(cmd) {
+    for c in re!(r"\$\{([A-Za-z_]\w*):{0,2}=|(?:^|[\s;&(])([A-Za-z_]\w*)\[[^\]\s]*\]\+?=")
+        .captures_iter(cmd)
+    {
         env.insert(c.get(1).or(c.get(2)).unwrap().as_str().into(), None);
     }
     let env: HashMap<_, _> = env
@@ -673,13 +675,18 @@ fn expand(tok: &str, cmd: &str, session: &Path) -> String {
     let mut tok = tok.to_owned();
     for _ in 0..3 {
         // zsh reads `$X:h` and `$X[2,9]` as a modifier or a slice, and `${X…}` may hold one: left as written.
-        let next = re!(r"\$(?:\{([A-Za-z_]\w*)(\}?)|([A-Za-z_]\w*)([:\[]?))").replace_all(&tok, |c: &regex::Captures| {
-            let name = c.get(1).or(c.get(3)).unwrap().as_str();
-            if c.get(1).is_some_and(|_| c[2].is_empty()) || c.get(4).is_some_and(|m| !m.is_empty()) {
-                return c[0].to_string();
-            }
-            env.get(name).cloned().unwrap_or_else(|| c[0].into())
-        });
+        let next = re!(r"\$(?:\{([A-Za-z_]\w*)(\}?)|([A-Za-z_]\w*)([:\[]?))").replace_all(
+            &tok,
+            |c: &regex::Captures| {
+                let name = c.get(1).or(c.get(3)).unwrap().as_str();
+                if c.get(1).is_some_and(|_| c[2].is_empty())
+                    || c.get(4).is_some_and(|m| !m.is_empty())
+                {
+                    return c[0].to_string();
+                }
+                env.get(name).cloned().unwrap_or_else(|| c[0].into())
+            },
+        );
         if next == tok {
             break;
         }
@@ -748,7 +755,13 @@ fn tmp_root() -> Option<PathBuf> {
     let t = PathBuf::from(std::env::var_os("TMPDIR")?);
     let r = real(&t);
     // Only a real temp folder; a TMPDIR like /Volumes/data would make a whole drive scratch.
-    let temp = ["/private/var/folders", "/private/tmp", "/private/var/tmp", "/tmp", "/var/tmp"];
+    let temp = [
+        "/private/var/folders",
+        "/private/tmp",
+        "/private/var/tmp",
+        "/tmp",
+        "/var/tmp",
+    ];
     (t.is_absolute()
         && !t.iter().any(|c| c == "..")
         && temp.iter().any(|d| r.starts_with(d))
@@ -773,13 +786,12 @@ fn in_scratch(p: &Path) -> bool {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .is_some_and(|root| {
-                p.strip_prefix(real(Path::new(root.trim())))
-                    .is_ok_and(|r| {
-                        let c: Vec<_> = r.iter().map(|c| c.to_string_lossy()).collect();
-                        c.first().is_some_and(|f| f.starts_with("review-"))
-                            || (c.first().is_some_and(|f| f != "t3")
-                                && c.iter().rev().skip(1).any(|x| x.starts_with("scratch")))
-                    })
+                p.strip_prefix(real(Path::new(root.trim()))).is_ok_and(|r| {
+                    let c: Vec<_> = r.iter().map(|c| c.to_string_lossy()).collect();
+                    c.first().is_some_and(|f| f.starts_with("review-"))
+                        || (c.first().is_some_and(|f| f != "t3")
+                            && c.iter().rev().skip(1).any(|x| x.starts_with("scratch")))
+                })
             })
 }
 /// Every path `p` can name, after symlinks resolve, is inside a scratch root; a glob or brace
@@ -919,7 +931,8 @@ fn moved_target(t: &str, cmd: &str, session: &Path, cwd: &Path, lost: Option<&st
                 && !cmd.contains("CDPATH")
                 && !new_links(cmd, session).iter().any(|(l, _)| {
                     let (to, l) = (to.trim_start_matches("./"), l.trim_start_matches("./"));
-                    to.trim_end_matches('/') == l.trim_end_matches('/') || to.starts_with(&format!("{l}/"))
+                    to.trim_end_matches('/') == l.trim_end_matches('/')
+                        || to.starts_with(&format!("{l}/"))
                 }) =>
         {
             cwd.join(to)
@@ -1268,17 +1281,107 @@ fn inspect_git(
         {
             "Discards all local modifications. Stash your changes first."
         }
-        "worktree" if bad_worktree_add(opts, cwd) => {
-            "Put manual worktrees in /Volumes/dee/Coding/.worktrees/<repo>-<slug> (never sibling or nested repo folders), and remove them with `git worktree remove` after merging."
-        }
+        "worktree" => return check_worktree_add(opts, cwd),
         _ => return None,
     };
     Some(why.into())
 }
 
-fn bad_worktree_add(opts: &[String], cwd: &Path) -> bool {
+fn normalize_worktree_path(raw: &str, cwd: &Path) -> PathBuf {
+    let expanded = ctx::expand_tilde(raw);
+    let joined = if expanded.is_absolute() {
+        expanded
+    } else {
+        cwd.join(expanded)
+    };
+    let mut norm = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::Prefix(pr) => norm.push(pr.as_os_str()),
+            std::path::Component::RootDir => norm.push("/"),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                norm.pop();
+            }
+            std::path::Component::Normal(c) => norm.push(c),
+        }
+    }
+    if norm.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        norm
+    }
+}
+
+fn dangerous_worktree_dir(norm: &Path, cwd: &Path) -> bool {
+    let s = norm.to_string_lossy();
+    let trimmed = if s == "/" {
+        "/"
+    } else {
+        s.trim_end_matches('/')
+    };
+    let exact_forbidden = [
+        "/",
+        "~",
+        "/Users",
+        "/home",
+        "/Volumes",
+        "/tmp",
+        "/private/tmp",
+        "/var",
+        "/private/var",
+        "/opt",
+        "~/Desktop",
+        "~/Downloads",
+        "~/Documents",
+    ];
+    for entry in exact_forbidden {
+        let p = normalize_worktree_path(entry, cwd);
+        let ps = p.to_string_lossy();
+        let pt = if ps == "/" {
+            "/"
+        } else {
+            ps.trim_end_matches('/')
+        };
+        if trimmed == pt {
+            return true;
+        }
+    }
+    let prefix_forbidden = [
+        "/etc",
+        "/private/etc",
+        "/System",
+        "/Library",
+        "/Applications",
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/boot",
+        "/root",
+        "~/.ssh",
+        "~/.aws",
+        "~/.gnupg",
+        "~/.kube",
+        "~/.nope",
+        "~/.agent-guard",
+    ];
+    for entry in prefix_forbidden {
+        let p = normalize_worktree_path(entry, cwd);
+        let ps = p.to_string_lossy();
+        let pt = ps.trim_end_matches('/');
+        if trimmed == pt || trimmed.starts_with(&format!("{pt}/")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_worktree_add(opts: &[String], cwd: &Path) -> Option<String> {
     if opts.first().map(String::as_str) != Some("add") {
-        return false;
+        return None;
     }
     let mut i = 1;
     let mut after_dd = false;
@@ -1303,36 +1406,38 @@ fn bad_worktree_add(opts: &[String], cwd: &Path) -> bool {
         target = Some(a);
         break;
     }
-    let Some(raw) = target else { return false };
-    let expanded = ctx::expand_tilde(raw);
-    let joined = if expanded.is_absolute() {
-        expanded
-    } else {
-        cwd.join(expanded)
-    };
-    let mut norm = PathBuf::new();
-    for comp in joined.components() {
-        match comp {
-            std::path::Component::Prefix(pr) => norm.push(pr.as_os_str()),
-            std::path::Component::RootDir => norm.push("/"),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                norm.pop();
-            }
-            std::path::Component::Normal(c) => norm.push(c),
-        }
+    let raw = target?;
+    let norm = normalize_worktree_path(raw, cwd);
+    if dangerous_worktree_dir(&norm, cwd) {
+        return Some(format!(
+            "Refusing to create a git worktree in protected system or home directory `{}`.",
+            norm.display()
+        ));
+    }
+    let roots = ctx::worktree_roots();
+    if roots.is_empty() {
+        return None;
     }
     let s = norm.to_string_lossy();
     let t3_home = ctx::expand_tilde("~/.t3/worktrees");
     let t3_home_s = format!("{}/", t3_home.to_string_lossy().trim_end_matches('/'));
-    let allowed = s.starts_with("/Volumes/dee/Coding/.worktrees/")
-        || s.starts_with("/Volumes/dee/.offload/t3/worktrees/")
+    let allowed = roots.iter().any(|r| s.starts_with(&format!("{r}/")))
         || s.starts_with(&t3_home_s)
         || s.starts_with("/tmp/")
         || s.starts_with("/private/tmp/")
         || s.starts_with("/var/folders/")
         || s.starts_with("/private/var/folders/");
-    !allowed
+    if allowed {
+        return None;
+    }
+    let where_msg = if roots.len() == 1 {
+        format!("{}/<repo>-<slug>", roots[0])
+    } else {
+        format!("{} (e.g. {}/<repo>-<slug>)", roots.join(" or "), roots[0])
+    };
+    Some(format!(
+        "Put manual worktrees in {where_msg} (never sibling or nested repo folders), and remove them with `git worktree remove` after merging."
+    ))
 }
 
 /// `$(…)` / backtick bodies that only decode or print text, replaced by their output, so

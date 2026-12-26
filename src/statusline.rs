@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::{
     fs,
     io::Read,
+    os::unix::{fs::PermissionsExt, process::CommandExt},
     path::Path,
     process::{Command, Stdio},
     sync::LazyLock,
@@ -55,6 +56,166 @@ fn clip(s: &str, limit: usize) -> String {
     }
     out.push('…');
     out
+}
+fn clip_badge(s: &str, limit: usize) -> String {
+    if limit == 0 {
+        return String::new();
+    }
+    static CONTROL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\p{C}").unwrap());
+    let mut used = 0usize;
+    let mut out = String::new();
+    let mut has_ansi = false;
+    let mut clipped = false;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b
+            && let Some(m) = ansi().find(&s[i..])
+            && m.start() == 0
+        {
+            out.push_str(m.as_str());
+            has_ansi = true;
+            i += m.end();
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+        let mut buf = [0u8; 4];
+        if CONTROL.is_match(ch.encode_utf8(&mut buf)) {
+            continue;
+        }
+        let w = cells(ch);
+        if used + w > limit {
+            clipped = true;
+            break;
+        }
+        used += w;
+        out.push(ch);
+    }
+    if !clipped {
+        if has_ansi && !out.ends_with(RESET) {
+            out.push_str(RESET);
+        }
+        return out;
+    }
+    // Re-walk cleanly capping to `limit - 1` visible cells so trailing `…` fits within `limit`.
+    out.clear();
+    used = 0;
+    has_ansi = false;
+    i = 0;
+    let cap = limit.saturating_sub(1);
+    while i < bytes.len() {
+        if bytes[i] == 0x1b
+            && let Some(m) = ansi().find(&s[i..])
+            && m.start() == 0
+        {
+            out.push_str(m.as_str());
+            has_ansi = true;
+            i += m.end();
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+        let mut buf = [0u8; 4];
+        if CONTROL.is_match(ch.encode_utf8(&mut buf)) {
+            continue;
+        }
+        let w = cells(ch);
+        if used + w > cap {
+            break;
+        }
+        used += w;
+        out.push(ch);
+    }
+    out.push('…');
+    if has_ansi {
+        out.push_str(RESET);
+    }
+    out
+}
+fn run_plugin(path: &Path, cwd: &str, timeout_ms: u64) -> Option<String> {
+    let mut output = tempfile::tempfile().ok()?;
+    let mut cmd = Command::new(path);
+    cmd.process_group(0)
+        .stdin(Stdio::null())
+        .stdout(output.try_clone().ok()?)
+        .stderr(Stdio::null());
+    if Path::new(cwd).is_dir() {
+        cmd.current_dir(cwd);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let status = loop {
+        if let Some(st) = child.try_wait().ok()? {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    if !status.success() {
+        return None;
+    }
+    use std::io::Seek;
+    output.rewind().ok()?;
+    let mut text = String::new();
+    output.read_to_string(&mut text).ok()?;
+    Some(text)
+}
+fn statusline_badges(cwd: &str) -> Vec<String> {
+    if ctx::env_var("NOPE_STATUSLINE_NO_PLUGINS")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+    {
+        return Vec::new();
+    }
+    let dir = ctx::agent_stack_config_dir().join("statusline.d");
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<_> = rd
+        .filter_map(Result::ok)
+        .filter(|e| {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            !s.starts_with('.') && !s.ends_with('~') && e.path().is_file()
+        })
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+    let mut badges = Vec::new();
+    for entry in entries {
+        let path = entry.path();
+        let is_exec = fs::metadata(&path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false);
+        let raw = if is_exec {
+            run_plugin(&path, cwd, 50)
+        } else {
+            fs::read_to_string(&path).ok()
+        };
+        let Some(raw) = raw else {
+            continue;
+        };
+        let Some(line) = raw.lines().map(str::trim).find(|l| !l.is_empty()) else {
+            continue;
+        };
+        let clipped = clip_badge(line, 40);
+        if width(&clipped) > 0 {
+            badges.push(clipped);
+        }
+    }
+    badges
 }
 fn git(cwd: &str, args: &[&str], timeout: u64) -> Option<String> {
     // A temp file avoids a full pipe blocking a large git status while we enforce the deadline.
@@ -316,7 +477,17 @@ pub fn render(d: &Value, columns: usize) -> String {
         format!("{DIM}7d pending{RESET}")
     };
     let quota = format!("{quota} {DIM}left{RESET}");
-    let second = format!("{context}  {DIM}│{RESET}  {quota}");
+    let badges = statusline_badges(cwd);
+    let sep = format!("  {DIM}│{RESET}  ");
+    let mut second = format!("{context}{sep}{quota}");
+    let mut remaining_badges = badges.as_slice();
+    if !badges.is_empty() {
+        let joined = badges.join(&sep);
+        if width(&second) + width(&sep) + width(&joined) + width(&compact) + 3 <= available {
+            second = format!("{second}{sep}{joined}");
+            remaining_badges = &[];
+        }
+    }
     let mut lines = vec![heading];
     if width(&second) + width(&compact) + 3 <= available {
         lines.push(format!(
@@ -334,6 +505,27 @@ pub fn render(d: &Value, columns: usize) -> String {
             context += &compact
         }
         lines.extend([context, quota]);
+    }
+    if !remaining_badges.is_empty() {
+        let mut cur = String::new();
+        for b in remaining_badges {
+            let item = if width(b) > available {
+                clip_badge(b, available)
+            } else {
+                b.clone()
+            };
+            if cur.is_empty() {
+                cur = item;
+            } else if width(&cur) + width(&sep) + width(&item) <= available {
+                cur = format!("{cur}{sep}{item}");
+            } else {
+                lines.push(cur);
+                cur = item;
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
     }
     lines
         .into_iter()

@@ -61,9 +61,10 @@ pub fn expand_tilde(path: &str) -> PathBuf {
 /// Read `NOPE_*`, falling back to the legacy `AGENT_GUARD_*` name, then `<nope dir>/config.env`.
 pub fn env_var(name: &str) -> Result<String, std::env::VarError> {
     std::env::var(name).or_else(|e| match name.strip_prefix("NOPE_") {
-        Some(rest) => std::env::var(format!("AGENT_GUARD_{rest}"))
-            .or_else(|_| config_var(name).ok_or(e)),
-        None => Err(e),
+        Some(rest) => {
+            std::env::var(format!("AGENT_GUARD_{rest}")).or_else(|_| config_var(name).ok_or(e))
+        }
+        None => config_var(name).ok_or(e),
     })
 }
 
@@ -80,7 +81,17 @@ fn config_var(name: &str) -> Option<String> {
         .filter(|l| !l.starts_with('#'))
         .filter_map(|l| l.strip_prefix("export ").unwrap_or(l).split_once('='))
         .find(|(k, _)| k.trim() == name)
-        .map(|(_, v)| v.trim().trim_matches('"').to_string())
+        .map(|(_, v)| {
+            let v = v.trim();
+            if v.len() >= 2
+                && ((v.starts_with('"') && v.ends_with('"'))
+                    || (v.starts_with('\'') && v.ends_with('\'')))
+            {
+                v[1..v.len() - 1].to_string()
+            } else {
+                v.trim_matches('"').to_string()
+            }
+        })
 }
 
 /// True when text carries the `nope-ok` override (or legacy `agent-guard-ok`).
@@ -110,6 +121,66 @@ pub fn state_dir() -> PathBuf {
     };
     let _ = fs::create_dir_all(&dir);
     dir
+}
+
+/// Shared `agent-stack` state exchange directory:
+/// `${AGENT_STACK_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-stack}`.
+pub fn agent_stack_state_dir() -> PathBuf {
+    if let Ok(v) = env_var("AGENT_STACK_STATE_DIR")
+        && !v.trim().is_empty()
+    {
+        return expand_tilde(v.trim());
+    }
+    if let Ok(v) = env_var("XDG_STATE_HOME")
+        && !v.trim().is_empty()
+    {
+        return expand_tilde(v.trim()).join("agent-stack");
+    }
+    home_dir().join(".local/state/agent-stack")
+}
+
+/// Shared `agent-stack` config directory: `${XDG_CONFIG_HOME:-~/.config}/agent-stack`.
+pub fn agent_stack_config_dir() -> PathBuf {
+    if let Ok(v) = env_var("XDG_CONFIG_HOME")
+        && !v.trim().is_empty()
+    {
+        return expand_tilde(v.trim()).join("agent-stack");
+    }
+    home_dir().join(".config/agent-stack")
+}
+
+/// Optional colon-separated worktree roots from `NOPE_WORKTREE_ROOTS`, normalized without trailing `/`.
+pub fn worktree_roots() -> Vec<String> {
+    let Ok(raw) = env_var("NOPE_WORKTREE_ROOTS") else {
+        return Vec::new();
+    };
+    raw.split(':')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|entry| {
+            let expanded = expand_tilde(entry);
+            let abs = if expanded.is_absolute() {
+                expanded
+            } else {
+                std::env::current_dir().ok()?.join(expanded)
+            };
+            let mut norm = PathBuf::new();
+            for comp in abs.components() {
+                match comp {
+                    std::path::Component::Prefix(pr) => norm.push(pr.as_os_str()),
+                    std::path::Component::RootDir => norm.push("/"),
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        norm.pop();
+                    }
+                    std::path::Component::Normal(c) => norm.push(c),
+                }
+            }
+            let s = norm.to_string_lossy();
+            let trimmed = s.trim_end_matches('/');
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+        .collect()
 }
 
 pub fn open_state_db() -> Option<StateDb> {

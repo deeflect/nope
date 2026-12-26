@@ -3,7 +3,6 @@ use crate::{
     guards::{bigread, safebash},
     install,
 };
-use rusqlite::Connection;
 use serde_json::json;
 use std::{
     error::Error,
@@ -132,9 +131,13 @@ fn doctor(args: &[String]) -> Result<()> {
     );
     println!("Legacy marker files: {}", markers(&dir, false, false)?);
     for (h, p) in install::paths() {
-        let status = match install::wiring(&p, h) {
-            Ok((ready, total)) => format!("{ready}/{total} events wired"),
-            Err(e) => e,
+        let status = if !p.exists() {
+            "not installed".into()
+        } else {
+            match install::wiring(&p, h) {
+                Ok((ready, total)) => format!("{ready}/{total} events wired"),
+                Err(e) => e,
+            }
         };
         println!("{}: {status} ({})", h.as_str(), p.display());
     }
@@ -156,17 +159,24 @@ fn doctor(args: &[String]) -> Result<()> {
 }
 
 fn gc(args: &[String]) -> Result<()> {
-    if args.iter().any(|a| a != "--prune-legacy") {
-        return Err("usage: gc [--prune-legacy]".into());
+    if args
+        .iter()
+        .any(|a| !matches!(a.as_str(), "--prune-legacy" | "--vacuum"))
+    {
+        return Err("usage: gc [--vacuum] [--prune-legacy]".into());
     }
     let dir = ctx::state_dir();
     let db = StateDb::open_in_dir(&dir)?;
     let removed = db.force_gc()?;
-    let conn = Connection::open(StateDb::db_path(&dir))?;
-    conn.busy_timeout(std::time::Duration::from_millis(2000))?;
-    match conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM") {
-        Ok(()) => println!("SQLite vacuumed; {removed} expired keys removed."),
-        Err(e) => eprintln!("gc warning: VACUUM skipped ({e}); {removed} expired keys removed."),
+    if args.iter().any(|s| s == "--vacuum") {
+        match db.vacuum() {
+            Ok(()) => println!("SQLite vacuumed; {removed} expired keys removed."),
+            Err(e) => {
+                eprintln!("gc warning: VACUUM skipped ({e}); {removed} expired keys removed.")
+            }
+        }
+    } else {
+        println!("{removed} expired keys removed.");
     }
     if args.iter().any(|s| s == "--prune-legacy") {
         println!(

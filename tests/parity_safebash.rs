@@ -11,13 +11,16 @@ fn isolated(name: &str) -> bool {
     let tmp = TempDir::new().unwrap();
     let mut cmd = Command::new(env::current_exe().unwrap());
     for (k, _) in env::vars_os() {
-        if k.to_string_lossy().starts_with("GIT_") {
-            cmd.env_remove(k);
+        let ks = k.to_string_lossy();
+        if ks.starts_with("GIT_")
+            || ks.starts_with("NOPE_")
+            || ks == "AGENT_STACK_STATE_DIR"
+            || ks == "XDG_STATE_HOME"
+            || ks == "XDG_CONFIG_HOME"
+        {
+            cmd.env_remove(&k);
         }
     }
-    cmd.env_remove("NOPE_ALT_GIT_EMAIL")
-        .env_remove("NOPE_ALT_GIT_NAME")
-        .env_remove("NOPE_ALT_GIT_PATHS");
     if name == "alt_git_identity_and_workdir" {
         cmd.env(
             "NOPE_ALT_GIT_EMAIL",
@@ -804,23 +807,26 @@ fn deploys_ship_only_committed_code() {
             "echo cf deploy",
         ],
     );
-    // Workstation CLIs that copy their own repo to the Mini are checked against that repo.
+    // Optional custom deploy commands via NOPE_DEPLOY_COMMANDS are ignored until configured.
     let bin = root.join("bin");
     fs::create_dir_all(&bin).unwrap();
-    fs::write(dirty.join("mini-agent"), "#!/bin/sh\n").unwrap();
-    std::os::unix::fs::symlink(dirty.join("mini-agent"), bin.join("mini-agent")).unwrap();
+    fs::write(dirty.join("custom-ship"), "#!/bin/sh\n").unwrap();
+    std::os::unix::fs::symlink(dirty.join("custom-ship"), bin.join("custom-ship")).unwrap();
     unsafe {
         env::set_var(
             "PATH",
             format!("{}:{}", bin.display(), env::var("PATH").unwrap()),
         )
     }
-    cases(c, true, &["mini-agent install"]);
+    cases(c, false, &["custom-ship install"]);
+    unsafe { env::set_var("NOPE_DEPLOY_COMMANDS", "custom-ship install") };
+    cases(c, true, &["custom-ship install"]);
     cases(
         c,
         false,
-        &["mini-agent doctor", "mini-agent install --help"],
+        &["custom-ship doctor", "custom-ship install --help"],
     );
+    unsafe { env::remove_var("NOPE_DEPLOY_COMMANDS") };
     // The existing one-time override allows and is logged.
     let cmd = "cf deploy # nope-ok";
     assert!(!action(cmd, d).is_block());
@@ -1164,60 +1170,62 @@ fn deploy_cheap_bypasses() {
     );
 }
 #[test]
-fn deploy_eco_sync_checks_only_shipped_files() {
-    if !isolated("deploy_eco_sync_checks_only_shipped_files") {
+fn deploy_configured_commands_are_opt_in() {
+    if !isolated("deploy_configured_commands_are_opt_in") {
         return;
     }
-    let tmp = TempDir::new().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    let eco = root.join("eco");
-    for f in [
-        "ecosystem.toml",
-        "voices/v.md",
-        "tools/a.py",
-        "tools/os_cli.py",
-        "tools/other.py",
-        "jobs/notes.py",
-        "jobs/other.py",
-    ] {
-        fs::create_dir_all(eco.join(f).parent().unwrap()).unwrap();
-        fs::write(eco.join(f), "x").unwrap();
-    }
-    fs::write(
-        eco.join("tools/eco_cli.py"),
-        "ROOT = 1\nFILES = (\"ecosystem.toml\", \"voices\",\n         \"tools/a.py\", \"jobs/notes.py\")\nJOBS = {}\n",
-    )
-    .unwrap();
-    committed(&eco);
-    let bin = root.join("bin");
-    fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(eco.join("tools/os_cli.py"), bin.join("os")).unwrap();
+    let (_t, c, d, _) = repos();
+    fs::create_dir_all(Path::new(&c).join("tools")).unwrap();
+    fs::write(Path::new(&c).join("tools/release.py"), "# release\n").unwrap();
+    Command::new("git")
+        .args(["-C", &c, "add", "tools/release.py"])
+        .status()
+        .unwrap();
+    Command::new("git")
+        .args(["-C", &c, "commit", "-qm", "add release script"])
+        .status()
+        .unwrap();
+    fs::create_dir_all(Path::new(&d).join("tools")).unwrap();
+    fs::write(Path::new(&d).join("tools/release.py"), "# release\n").unwrap();
+
+    // Unconfigured: custom scripts and CLIs pass cleanly even in a dirty repo.
+    cases(
+        &d,
+        false,
+        &["python3 tools/release.py deploy", "my-deployer publish"],
+    );
+
+    // Configured via NOPE_DEPLOY_COMMANDS: matching commands check the shipping repo.
     unsafe {
         env::set_var(
-            "PATH",
-            format!("{}:{}", bin.display(), env::var("PATH").unwrap()),
-        )
+            "NOPE_DEPLOY_COMMANDS",
+            "release.py deploy, my-deployer pub*",
+        );
     }
-    let cwd = root.to_str().unwrap();
-    for f in [
-        "tools/other.py",
-        "jobs/other.py",
-        "HANDOFF.md",
-        "tools/new.py",
-    ] {
-        fs::write(eco.join(f), "edited").unwrap();
-    }
-    cases(cwd, false, &["os eco sync"]);
-    for f in ["tools/a.py", "voices/new.md", "ecosystem.toml"] {
-        let before = fs::read(eco.join(f)).ok();
-        fs::write(eco.join(f), "edited").unwrap();
-        cases(cwd, true, &["os eco sync"]);
-        match before {
-            Some(b) => fs::write(eco.join(f), b).unwrap(),
-            None => fs::remove_file(eco.join(f)).unwrap(),
-        }
-    }
-    cases(cwd, false, &["os eco sync", "os eco sync --dry-run"]);
+    cases(
+        &d,
+        true,
+        &[
+            "python3 tools/release.py deploy",
+            "python3 tools/release.py deploy --prod",
+            "my-deployer publish",
+        ],
+    );
+    cases(
+        &c,
+        false,
+        &["python3 tools/release.py deploy", "my-deployer publish"],
+    );
+    cases(
+        &d,
+        false,
+        &[
+            "python3 tools/release.py status",
+            "python3 tools/release.py deploy --dry-run",
+            "my-deployer list",
+        ],
+    );
+    unsafe { env::remove_var("NOPE_DEPLOY_COMMANDS") };
 }
 #[test]
 fn rm_inside_own_scratch_dirs() {
@@ -2132,7 +2140,45 @@ fn worktree_add_location_guard() {
     if !isolated("worktree_add_location_guard") {
         return;
     }
-    let cwd = "/Volumes/dee/Coding/nope";
+    let cwd = "/workspace/projects/nope";
+    // 1. When NOPE_WORKTREE_ROOTS is unset: normal worktree locations are allowed,
+    //    while dangerous system/home root directories remain blocked.
+    unsafe { env::remove_var("NOPE_WORKTREE_ROOTS") };
+    cases(
+        cwd,
+        false,
+        &[
+            "git worktree add ../nope-wt-foo -b fix/foo",
+            "git worktree add -b fix/foo ../nope-wt-foo main",
+            "git worktree add .worktrees/foo",
+            "git worktree add /workspace/projects/nope-wt-foo",
+            "git worktree add /tmp/wt-scratch -b test/x",
+            "git worktree list",
+            "git worktree remove ../nope-wt-foo",
+            "git worktree prune",
+        ],
+    );
+    cases(
+        cwd,
+        true,
+        &[
+            "git worktree add /",
+            "git worktree add ~",
+            "git worktree add /tmp",
+            "git worktree add /etc/wt-bad",
+            "git worktree add /usr/local/wt-bad",
+            "git worktree add ~/.nope/wt-bad",
+        ],
+    );
+
+    // 2. When NOPE_WORKTREE_ROOTS is set: only configured roots (plus scratch /tmp & ~/.t3/worktrees) pass,
+    //    and refusal messages cite the configured roots dynamically.
+    unsafe {
+        env::set_var(
+            "NOPE_WORKTREE_ROOTS",
+            "/workspace/.worktrees:/offload/worktrees",
+        );
+    }
     cases(
         cwd,
         true,
@@ -2140,17 +2186,25 @@ fn worktree_add_location_guard() {
             "git worktree add ../nope-wt-foo -b fix/foo",
             "git worktree add -b fix/foo ../nope-wt-foo main",
             "git worktree add .worktrees/foo",
-            "git worktree add /Volumes/dee/Coding/nope-wt-foo",
-            "git worktree add /Volumes/dee/Coding/bets/app-wt-fix -b fix/x",
+            "git worktree add /workspace/projects/nope-wt-foo",
+            "git worktree add /",
+            "git worktree add ~",
         ],
+    );
+    let GuardAction::Block { reason, .. } = action("git worktree add ../nope-wt-foo", cwd) else {
+        panic!("expected worktree block");
+    };
+    assert!(
+        reason.contains("/workspace/.worktrees") && reason.contains("/offload/worktrees"),
+        "{reason}"
     );
     cases(
         cwd,
         false,
         &[
-            "git worktree add /Volumes/dee/Coding/.worktrees/nope-foo -b fix/foo",
-            "git worktree add -b fix/foo /Volumes/dee/Coding/.worktrees/nope-foo main",
-            "git worktree add /Volumes/dee/.offload/t3/worktrees/proj/t3-1",
+            "git worktree add /workspace/.worktrees/nope-foo -b fix/foo",
+            "git worktree add -b fix/foo /workspace/.worktrees/nope-foo main",
+            "git worktree add /offload/worktrees/proj/t3-1",
             "git worktree add /tmp/wt-scratch -b test/x",
             "git worktree list",
             "git worktree remove ../nope-wt-foo",
@@ -2158,8 +2212,23 @@ fn worktree_add_location_guard() {
             "git worktree add ../nope-wt-foo # nope-ok",
         ],
     );
+
+    // Dirty-deploy message also cites the configured worktree root when set, and omits personal paths when unset.
+    let (_t, c, d, _) = repos();
+    let GuardAction::Block { reason: d_set, .. } = action("cf deploy", &d) else {
+        panic!("expected dirty deploy block");
+    };
+    assert!(d_set.contains("in /workspace/.worktrees/"), "{d_set}");
+    unsafe { env::remove_var("NOPE_WORKTREE_ROOTS") };
+    let GuardAction::Block {
+        reason: d_unset, ..
+    } = action("cf deploy", &d)
+    else {
+        panic!("expected dirty deploy block");
+    };
+    assert!(!d_unset.contains("/workspace/.worktrees"), "{d_unset}");
+
     // Tool audit folders (.maintain/, .craft/, .hyperframes/) must not trigger dirty-deploy blocks.
-    let (_t, c, _d, _) = repos();
     for dir in [".maintain", ".craft", ".hyperframes"] {
         let p = Path::new(&c).join(dir);
         fs::create_dir_all(&p).unwrap();

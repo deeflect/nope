@@ -1,0 +1,34 @@
+{
+  "account_models": {
+    "cursor:main": {
+      "allow": ["grok-3"],
+      "reason": "main Cursor delegates require explicit grok-3. Route Gemini to antigravity, Claude to claudeAgent, or GPT to codex."
+    }
+  },
+  "driver_disallow": {
+    "antigravity": [
+      {
+        "match": "gpt",
+        "reason": "never route GPT models through antigravity — reserve its shared 3P pool for Claude and delegate GPT tasks to codex instead"
+      }
+    ]
+  },
+  "disallow_models": [
+    {
+      "match": "preview-only",
+      "reason": "do not delegate to preview-only models — use claude-opus-4-6 or claude-sonnet-4-6 instead"
+    }
+  ],
+  "require_reasoning_effort": [
+    {
+      "driver": "codex",
+      "model": "gpt-5",
+      "disallow": ["low"],
+      "suggest": "high"
+    }
+  ],
+  "claude_fallback": "claudeAgent (claude-opus-4-6 / claude-sonnet-4-6)",
+  "advisor_notes": [
+    "Check the relevant pool before delegating."
+  ]
+}

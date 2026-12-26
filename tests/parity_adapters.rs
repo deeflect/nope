@@ -26,6 +26,7 @@ impl Fixture {
             .env("NOPE_HEADLESS", "1")
             .env("NOPE_DIR", self.path(".nope"))
             .env("NOPE_STATE_DIR", self.path("state"))
+            .env("NOPE_MEMKA_URL", "off")
             .env("MEMNIGHTLY", "1")
             .envs(self.1.iter().copied());
         c
@@ -280,7 +281,11 @@ fn agent_contract_and_subagent_start_use_claude_json_envelopes() {
 #[test]
 fn delegates_match_only_the_native_server_names_and_unwrap_tool_call() {
     let f = Fixture::new();
-    let bad = json!({"task":"build", "target":{"driverKind":"codex","model":"gpt-6.2-sol"}});
+    write(
+        &f.path(".nope/policy.json"),
+        br#"{"require_reasoning_effort":[{"driver":"codex","model":"gpt-5","suggest":"high"}]}"#,
+    );
+    let bad = json!({"task":"build", "target":{"driverKind":"codex","model":"gpt-5"}});
     for (h, server) in [
         ("claude", "t3-code"),
         ("codex", "t3-code"),
@@ -1116,22 +1121,37 @@ fn prompt_events_emit_one_message_in_each_native_schema() {
 fn t3_code_hooks_cover_call_mcp_tool_prompt_unwrap_null_args_and_nonblocking_stop() {
     let mut f = Fixture::new();
     f.1.push(("T3CODE_THREAD_ID", "thread-t3-1"));
+    write(
+        &f.path(".nope/policy.json"),
+        br#"{"require_reasoning_effort":[{"driver":"codex","model":"gpt-5","disallow":["low"],"suggest":"high"}]}"#,
+    );
 
     // 1. AGY call_mcp_tool delegates (direct and via tool_call) are intercepted.
-    let bad_delegate = json!({"task":"build","target":{"providerInstanceId":"codex","model":"gpt-6.3-astra"}});
+    let bad_delegate =
+        json!({"task":"build","target":{"providerInstanceId":"codex","model":"gpt-5"}});
     let direct = f.agy(
         "call_mcp_tool",
         json!({"ServerName":"t3-code","ToolName":"delegate_task","Arguments":bad_delegate}),
     );
     assert_eq!(direct["decision"], "deny");
-    assert!(direct["reason"].as_str().unwrap().contains("reasoningEffort"));
+    assert!(
+        direct["reason"]
+            .as_str()
+            .unwrap()
+            .contains("reasoningEffort")
+    );
 
     let wrapped = f.agy(
         "call_mcp_tool",
         json!({"ServerName":"t3-code","ToolName":"tool_call","Arguments":{"name":"delegate_task","arguments":bad_delegate}}),
     );
     assert_eq!(wrapped["decision"], "deny");
-    assert!(wrapped["reason"].as_str().unwrap().contains("reasoningEffort"));
+    assert!(
+        wrapped["reason"]
+            .as_str()
+            .unwrap()
+            .contains("reasoningEffort")
+    );
 
     // 2. Cursor delegate_task is intercepted too.
     let cur = out_json(f.event(
@@ -1140,7 +1160,12 @@ fn t3_code_hooks_cover_call_mcp_tool_prompt_unwrap_null_args_and_nonblocking_sto
         json!({"tool_name":"mcp__t3-code__delegate_task","tool_input":bad_delegate}),
     ));
     assert_eq!(cur["permission"], "deny");
-    assert!(cur["agent_message"].as_str().unwrap().contains("reasoningEffort"));
+    assert!(
+        cur["agent_message"]
+            .as_str()
+            .unwrap()
+            .contains("reasoningEffort")
+    );
 
     // 3. AGY zero-arg MCP call (omitted/null args) passes privacy; array args still fail closed.
     let ok_zero = out_json(f.event(
@@ -1184,7 +1209,10 @@ fn t3_code_hooks_cover_call_mcp_tool_prompt_unwrap_null_args_and_nonblocking_sto
     let ctx = pv["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .unwrap_or("");
-    assert!(ctx.contains("Done when:"), "expected kick nudge, got: {ctx}");
+    assert!(
+        ctx.contains("Done when:"),
+        "expected kick nudge, got: {ctx}"
+    );
     assert!(!ctx.contains("Pasted dump"), "unexpected dump nudge: {ctx}");
 
     // 5. Inside T3 Code, Stop hook does not block/double-post on AGY, Claude, or Cursor.
@@ -1195,13 +1223,34 @@ fn t3_code_hooks_cover_call_mcp_tool_prompt_unwrap_null_args_and_nonblocking_sto
         &["config", "user.name", "Fix"][..],
         &["config", "user.email", "fix@example.test"][..],
     ] {
-        assert!(Command::new("git").current_dir(&repo_dir).args(args).status().unwrap().success());
+        assert!(
+            Command::new("git")
+                .current_dir(&repo_dir)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
     }
     for name in ["a.rs", "b.py", "c.ts"] {
         write(&repo_dir.join(name), "base");
     }
-    assert!(Command::new("git").current_dir(&repo_dir).args(["add", "."]).status().unwrap().success());
-    assert!(Command::new("git").current_dir(&repo_dir).args(["commit", "-qm", "base"]).status().unwrap().success());
+    assert!(
+        Command::new("git")
+            .current_dir(&repo_dir)
+            .args(["add", "."])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&repo_dir)
+            .args(["commit", "-qm", "base"])
+            .status()
+            .unwrap()
+            .success()
+    );
 
     let agy_start = json!({"conversationId":"t3-stop-agy","workspacePaths":[&repo_dir]});
     out_json(f.event("agy", "session-start", agy_start.clone()));
@@ -1312,8 +1361,8 @@ fn codex_check_rewrite_preserves_failure_and_records_success() {
     }
     // An unclosed quote is not rewritten; the shell guard blocks it as unreadable.
     let out = f.event("codex", "pre-tool-use", payload("pytest 'unterminated"));
-    let text = String::from_utf8_lossy(&out.stdout).to_string()
-        + &String::from_utf8_lossy(&out.stderr);
+    let text =
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
     assert!(text.contains("Quotes the guard cannot read"), "{text}");
     for tool in ["exec_command", "functions.exec_command"] {
         let input = json!({"session_id":"runner","cwd":root,"tool_name":tool,
@@ -1400,7 +1449,7 @@ fn codex_code_mode_statements_are_wrapped_and_record_proof() {
     // Field set of Codex 0.179 PreToolUse for unified exec; commands follow real code-mode helper shapes.
     let payload = |cmd: &str| {
         json!({"session_id":"runner","turn_id":"t1","transcript_path":null,"cwd":root,
-        "hook_event_name":"PreToolUse","model":"gpt-6.3-astra","permission_mode":"default",
+        "hook_event_name":"PreToolUse","model":"gpt-5","permission_mode":"default",
         "tool_name":"Bash","tool_input":{"command":cmd},"tool_use_id":"call_1"})
     };
     let pre = |cmd: &str| out_json(f.event("codex", "pre-tool-use", payload(cmd)));
@@ -1630,4 +1679,272 @@ fn cursor_before_shell_runs_privacy_like_pre_tool_use() {
         json!({"command":"pwd","cwd":f.0.path()}),
     ));
     assert_eq!(ok["permission"], "allow");
+}
+
+#[test]
+fn install_and_uninstall_preserve_codex_hook_indices_in_place() {
+    let f = Fixture::new();
+    let codex_path = f.path(".codex/hooks.json");
+    let traka =
+        json!({"hooks":[{"type":"command","command":"traka hook codex pre-tool-use","timeout":5}]});
+    let old_nope = json!({"hooks":[{"type":"command","command":"/old/bin/nope hook codex pre-tool-use","timeout":10,"onFailure":"block"}]});
+    let user_hook =
+        json!({"hooks":[{"type":"command","command":"custom-audit --strict","timeout":5}]});
+    let traka_start = json!({"hooks":[{"type":"command","command":"traka hook codex session-start","timeout":5}]});
+    let old_nope_start = json!({"hooks":[{"type":"command","command":"/old/bin/nope hook codex session-start","timeout":10}]});
+    write(
+        &codex_path,
+        serde_json::to_vec_pretty(&json!({
+            "hooks": {
+                "PreToolUse": [traka, old_nope, user_hook],
+                "SessionStart": [old_nope_start, traka_start]
+            }
+        }))
+        .unwrap(),
+    );
+
+    let out = f
+        .cmd()
+        .args([
+            "install",
+            "--only",
+            "codex",
+            "--binary",
+            "/new/bin/nope",
+            "--apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let installed: Value = serde_json::from_slice(&fs::read(&codex_path).unwrap()).unwrap();
+    // Exact indices in PreToolUse (0=traka, 1=nope, 2=user) and SessionStart (0=nope, 1=traka) are preserved!
+    assert_eq!(installed["hooks"]["PreToolUse"][0], traka);
+    assert_eq!(
+        installed["hooks"]["PreToolUse"][1]["hooks"][0]["command"],
+        "/new/bin/nope hook codex pre-tool-use"
+    );
+    assert_eq!(
+        installed["hooks"]["PreToolUse"][1]["hooks"][0]["onFailure"],
+        "block"
+    );
+    assert_eq!(installed["hooks"]["PreToolUse"][2], user_hook);
+    assert_eq!(
+        installed["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+        "/new/bin/nope hook codex session-start"
+    );
+    assert_eq!(installed["hooks"]["SessionStart"][1], traka_start);
+
+    // Uninstall is dry-run by default.
+    let before_uninstall = fs::read(&codex_path).unwrap();
+    let dry = f
+        .cmd()
+        .args(["uninstall", "--only", "codex"])
+        .output()
+        .unwrap();
+    assert!(dry.status.success());
+    assert!(String::from_utf8_lossy(&dry.stdout).contains("would remove"));
+    assert_eq!(fs::read(&codex_path).unwrap(), before_uninstall);
+
+    // Uninstall --apply removes only nope entries without disturbing sibling hooks.
+    let applied = f
+        .cmd()
+        .args(["uninstall", "--only", "codex", "--apply"])
+        .output()
+        .unwrap();
+    assert!(applied.status.success());
+    let cleaned: Value = serde_json::from_slice(&fs::read(&codex_path).unwrap()).unwrap();
+    assert_eq!(cleaned["hooks"]["PreToolUse"], json!([traka, user_hook]));
+    assert_eq!(cleaned["hooks"]["SessionStart"], json!([traka_start]));
+    assert!(cleaned["hooks"].get("UserPromptSubmit").is_none());
+    assert!(cleaned["hooks"].get("PostToolUse").is_none());
+    assert!(cleaned["hooks"].get("Stop").is_none());
+}
+
+#[test]
+fn install_autodetects_missing_harnesses_and_supports_only_and_no_statusline() {
+    let f = Fixture::new();
+    // Only Claude settings.json and an empty .codex directory exist; Cursor and AGY are absent.
+    write(&f.path(".claude/settings.json"), b"{}\n");
+    fs::create_dir_all(f.path(".codex")).unwrap();
+
+    let out = f
+        .cmd()
+        .args(["install", "--no-statusline", "--apply"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("cursor:") && stdout.contains("skipped (not installed)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("agy:") && stdout.contains("skipped (not installed)"),
+        "{stdout}"
+    );
+    assert!(!f.path(".cursor/hooks.json").exists());
+    assert!(!f.path(".gemini/config/hooks.json").exists());
+    assert!(f.path(".codex/hooks.json").is_file());
+
+    let claude_no_sl: Value =
+        serde_json::from_slice(&fs::read(f.path(".claude/settings.json")).unwrap()).unwrap();
+    assert!(claude_no_sl.get("statusLine").is_none());
+    assert_eq!(claude_no_sl["hooks"].as_object().unwrap().len(), 10);
+
+    // Running install --only claude without --no-statusline adds statusLine.
+    assert!(
+        f.cmd()
+            .args(["install", "--only", "claude", "--apply"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let claude_with_sl: Value =
+        serde_json::from_slice(&fs::read(f.path(".claude/settings.json")).unwrap()).unwrap();
+    assert!(
+        claude_with_sl["statusLine"]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" statusline")
+    );
+
+    // Doctor reports missing harnesses cleanly without failing.
+    let doc = f.cmd().arg("doctor").output().unwrap();
+    assert!(doc.status.success());
+    let doc_out = String::from_utf8_lossy(&doc.stdout);
+    assert!(doc_out.contains("claude: 10/10 events wired"), "{doc_out}");
+    assert!(doc_out.contains("codex: 5/5 events wired"), "{doc_out}");
+    assert!(doc_out.contains("cursor: not installed"), "{doc_out}");
+
+    // Uninstall removes nope hooks and nope statusLine, skipping missing harnesses cleanly.
+    let un = f.cmd().args(["uninstall", "--apply"]).output().unwrap();
+    assert!(un.status.success());
+    let claude_after: Value =
+        serde_json::from_slice(&fs::read(f.path(".claude/settings.json")).unwrap()).unwrap();
+    assert!(claude_after.get("statusLine").is_none());
+    assert_eq!(claude_after["hooks"], json!({}));
+}
+
+#[test]
+fn gc_prunes_stale_24h_baselines_and_vacuum_truncates_wal() {
+    let f = Fixture::new();
+    let db_path = f.path("state/nope.db");
+    fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    // Simulate a legacy database created with auto_vacuum = NONE and bloated 7d-TTL baselines.
+    {
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute_batch("PRAGMA auto_vacuum = NONE; PRAGMA journal_mode = WAL;")
+            .unwrap();
+    }
+    let db = f.db();
+    let now = StateDb::now_secs();
+    let blob = "b".repeat(256 * 1024);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        for i in 0..8 {
+            conn.execute(
+                "INSERT INTO kv(key, value, updated_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    format!("baseline.stale{i}.repo"),
+                    &blob,
+                    now - 90_000,
+                    now + 500_000
+                ],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO kv(key, value, updated_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                "baseline-roots.stale0",
+                "[\"/r\"]",
+                now - 90_000,
+                now + 500_000
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO kv(key, value, updated_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params!["baseline.fresh.repo", "fresh", now - 3600, now + 80_000],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO kv(key, value, updated_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params!["other.longlived", "kept", now - 90_000, now + 500_000],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(FULL);").unwrap();
+    }
+    drop(db);
+    let bloated_bytes = fs::metadata(&db_path).unwrap().len();
+    assert!(
+        bloated_bytes > 1_500_000,
+        "expected bloated db, got {bloated_bytes}"
+    );
+
+    let out = f.cmd().args(["gc", "--vacuum"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("SQLite vacuumed; 9 expired keys removed."),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let compacted_bytes = fs::metadata(&db_path).unwrap().len();
+    assert!(
+        compacted_bytes * 4 < bloated_bytes,
+        "expected compacted size << {bloated_bytes}, got {compacted_bytes}"
+    );
+    let wal_path = f.path("state/nope.db-wal");
+    if wal_path.exists() {
+        assert_eq!(fs::metadata(&wal_path).unwrap().len(), 0);
+    }
+    let db = f.db();
+    assert_eq!(
+        db.get("baseline.fresh.repo").unwrap().as_deref(),
+        Some("fresh")
+    );
+    assert_eq!(db.get("other.longlived").unwrap().as_deref(), Some("kept"));
+    assert_eq!(db.get("baseline.stale0.repo").unwrap(), None);
+
+    // Also verify gitguard opportunistic baseline pruning cleans >24h baselines on capture.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO kv(key, value, updated_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                "baseline.opportunistic.old",
+                "old",
+                now - 95_000,
+                now + 400_000
+            ],
+        )
+        .unwrap();
+    }
+    let repo_dir = f.path("opportunistic-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    Command::new("git")
+        .current_dir(&repo_dir)
+        .args(["init", "-q"])
+        .status()
+        .unwrap();
+    write(&repo_dir.join("a.txt"), b"hello");
+    let _ = f.event(
+        "claude",
+        "session-start",
+        json!({"session_id":"opp-sess","cwd":repo_dir}),
+    );
+    assert_eq!(db.get("baseline.opportunistic.old").unwrap(), None);
 }

@@ -76,9 +76,10 @@ fn decoded(v: &Value) -> Value {
 }
 fn notify(event: &str) {
     if !ctx::is_headless()
-        && let Some(helper) = std::env::var_os("NOPE_AGY_NOTIFY").filter(|v| !v.is_empty())
+        && let Ok(helper) = ctx::env_var("NOPE_AGY_NOTIFY")
+        && !helper.trim().is_empty()
     {
-        let _ = Command::new(helper)
+        let _ = Command::new(ctx::expand_tilde(helper.trim()))
             .arg(event)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -898,17 +899,85 @@ fn advisory(p: &Value, message: Option<&str>) -> rusqlite::Result<Option<String>
     Ok(previous)
 }
 
-// Use Traka's last indexed sample only at a user boundary. Missing telemetry is harmless.
-fn context_hint(p: &Value) -> Option<GuardAction> {
-    let sid = p["conversationId"].as_str().filter(|s| !s.is_empty())?;
-    let path = ctx::home_dir().join(".local/share/traka/trace.db");
+fn context_json_sample(doc: &Value, sid: &str) -> Option<i64> {
+    let agy_sid = format!("agy:{sid}");
+    let tok = |v: &Value| v["prompt_tok_est"].as_i64().or_else(|| v.as_i64());
+    let matches_sid = |v: &Value| {
+        [
+            "session_id",
+            "sessionId",
+            "conversation_id",
+            "conversationId",
+        ]
+        .iter()
+        .find_map(|k| v[k].as_str())
+        .is_some_and(|s| s == sid || s == agy_sid)
+    };
+    if let Some(sessions) = doc["sessions"].as_object() {
+        return sessions
+            .get(&agy_sid)
+            .or_else(|| sessions.get(sid))
+            .and_then(tok);
+    }
+    if let Some(arr) = doc
+        .as_array()
+        .or_else(|| doc["sessions"].as_array())
+        .or_else(|| doc["turns"].as_array())
+    {
+        return arr.iter().rev().find(|v| matches_sid(v)).and_then(tok);
+    }
+    if let Some(obj) = doc.as_object() {
+        if let Some(entry) = obj.get(&agy_sid).or_else(|| obj.get(sid)) {
+            return tok(entry);
+        }
+        let has_sid_key = [
+            "session_id",
+            "sessionId",
+            "conversation_id",
+            "conversationId",
+        ]
+        .iter()
+        .any(|k| obj.contains_key(*k));
+        if (!has_sid_key || matches_sid(doc))
+            && let Some(t) = doc["prompt_tok_est"].as_i64()
+        {
+            return Some(t);
+        }
+    }
+    None
+}
+
+fn context_tokens_estimate(sid: &str) -> Option<i64> {
+    let ctx_path = ctx::agent_stack_state_dir().join("context.json");
+    if let Ok(bytes) = fs::read(&ctx_path)
+        && let Ok(doc) = serde_json::from_slice::<Value>(&bytes)
+        && let Some(sample) = context_json_sample(&doc, sid)
+    {
+        return (sample >= 300_000).then_some(sample);
+    }
+    let db_path = if let Ok(v) = ctx::env_var("NOPE_TRAKA_DB")
+        && !v.trim().is_empty()
+    {
+        ctx::expand_tilde(v.trim())
+    } else {
+        ctx::home_dir().join(".local/share/traka/trace.db")
+    };
+    if !db_path.is_file() {
+        return None;
+    }
     let trace =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .ok()?;
     trace
         .busy_timeout(std::time::Duration::from_millis(10))
         .ok()?;
-    let tokens = large_context(&trace, sid)?;
+    large_context(&trace, sid)
+}
+
+// Read agent-stack/context.json first, falling back to trace.db only if configured or present.
+fn context_hint(p: &Value) -> Option<GuardAction> {
+    let sid = p["conversationId"].as_str().filter(|s| !s.is_empty())?;
+    let tokens = context_tokens_estimate(sid)?;
     if !ctx::open_state_db()?
         .claim_once(
             &format!("context-hint.{}", ctx::sha256_hex(sid)),

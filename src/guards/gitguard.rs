@@ -426,6 +426,7 @@ fn capture(p: &Value, root: &Path) -> io::Result<()> {
     .map_err(io::Error::other)?;
     db.set(&k, &serde_json::to_string(&baseline)?, BASELINE_TTL_SECS)
         .map_err(io::Error::other)?;
+    let _ = db.prune_stale_baselines();
     ctx::log_decision(
         "gitguard",
         "allow",

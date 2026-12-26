@@ -13,10 +13,11 @@ fn print_usage() {
          \x20 verify <check> [args...]                 Run a check and record its exit against the current tree\n\
          \x20 privacy <claude|codex|cursor|agy|redact> Run standalone privacy guard / redactor\n\
          \x20 statusline                               Render 2-line Claude Code status bar\n\
-         \x20 install [--apply] [--claude-path ...]    Wire single-entry hooks across all 4 harnesses\n\
+         \x20 install [--apply] [--only ...] [--no-statusline] Wire hooks across installed harnesses\n\
+         \x20 uninstall [--apply] [--only ...]         Remove nope hooks and statusline cleanly\n\
          \x20 handoff-pack [args...]                   Deterministic cross-provider handoff packer\n\
          \x20 doctor [--bench]                         Health check, state stats, latency benchmark\n\
-         \x20 gc [--prune-legacy]                      Compact SQLite state & clean stale flat files"
+         \x20 gc [--vacuum] [--prune-legacy]           Expire stale state & compact SQLite DB"
     );
 }
 
@@ -57,6 +58,13 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("install error: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "uninstall" => match install::run_uninstall_cli(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("uninstall error: {e}");
                 ExitCode::from(1)
             }
         },

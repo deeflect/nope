@@ -28,6 +28,9 @@ fn isolated(name: &str, body: impl FnOnce(&Path)) {
         let k = k.to_string_lossy();
         if k.starts_with("NOPE_")
             || k.starts_with("T3CODE_")
+            || k == "AGENT_STACK_STATE_DIR"
+            || k == "XDG_STATE_HOME"
+            || k == "XDG_CONFIG_HOME"
             || k == "OPENCODE_DB"
             || k == "OPENCODE_GO_CAP_USD"
             || k == "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
@@ -40,6 +43,7 @@ fn isolated(name: &str, body: impl FnOnce(&Path)) {
         .current_dir(dir.path())
         .env("PARITY_CONTEXT_CASE", name)
         .env("HOME", dir.path())
+        .env("NOPE_MEMKA_URL", "off")
         .env(
             "NOPE_HEADLESS",
             if name == "tier_and_packet" { "1" } else { "0" },
@@ -94,7 +98,8 @@ fn launch(root: &Path, tid: &str) -> Value {
     fs::create_dir_all(repo.join(".git")).unwrap();
     json!({"cwd":repo,"session_id":"secret-session","agent_type":"coder","tool_use_id":tid,"tool_input":{"subagent_type":"coder","prompt":"private prompt"}})
 }
-case!(tier_and_packet, |_root| {
+case!(tier_and_packet, |root| {
+    // Without policy.json, only generic subagent tier rules apply (no personal model names).
     for (t, m, blocked) in [
         ("coder", "haiku", true),
         ("simple", "claude-haiku-5-5", true),
@@ -103,14 +108,27 @@ case!(tier_and_packet, |_root| {
         ("frontend", "opus", false),
         ("Explore", "haiku", false),
         ("fork", "opus", true),
-        ("coder", "claude-mythos-5-2", true),
-        ("claude", "fable", true),
+        ("coder", "preview-only-1", false),
     ] {
         assert_eq!(
             check_tier(&json!({"toolInput":{"subagentType":t,"model":m}})).is_block(),
-            blocked
+            blocked,
+            "{t} {m}"
         )
     }
+    // With policy.json disallow_models, banned models are blocked in both Agent and Workflow calls.
+    put(
+        root.join(".nope/policy.json"),
+        r#"{"disallow_models":[{"match":"preview-only"},{"match":"main-reserved"}]}"#,
+    );
+    assert!(
+        check_tier(&json!({"toolInput":{"subagentType":"coder","model":"preview-only-1"}}))
+            .is_block()
+    );
+    assert!(
+        check_tier(&json!({"toolInput":{"subagentType":"claude","model":"main-reserved"}}))
+            .is_block()
+    );
     assert!(
         deny(check_tier(&json!({"tool_input":{"subagent_type":"Plan"}})))
             .contains("model=\"sonnet\"")
@@ -122,7 +140,7 @@ case!(tier_and_packet, |_root| {
     assert!(deny(check_tier(&json!({"tool_name":"Workflow","tool_input":{"script":"agent('a',{model:'sonnet'}); agent('b')"}}))).contains("#2"));
     assert!(
         check_tier(
-            &json!({"tool_name":"Workflow","tool_input":{"script":"agent('a',{model:'fable'})"}})
+            &json!({"tool_name":"Workflow","tool_input":{"script":"agent('a',{model:'preview-only'})"}})
         )
         .is_block()
     );
@@ -399,8 +417,22 @@ case!(trace_cache_precedence_and_expiry, |root| {
     );
     assert_eq!(delegate_hook(&oc, Harness::Claude), GuardAction::Allow)
 });
-case!(delegate_routing_and_wrapped_arguments, |_root| {
-    let mut p = delegate("", "gpt-6.3-astra");
+case!(delegate_routing_and_wrapped_arguments, |root| {
+    // 1. Without policy.json, personal model routing rules are NOT enforced.
+    let mut p = delegate("", "gpt-5");
+    assert_eq!(delegate_hook(&p, Harness::Agy), GuardAction::Allow);
+    p["tool_input"]["target"]["options"] = json!({});
+    assert_eq!(delegate_hook(&p, Harness::Codex), GuardAction::Allow);
+    let mut f = delegate("claudeAgent", "preview-only");
+    assert_eq!(delegate_hook(&f, Harness::Claude), GuardAction::Allow);
+
+    // 2. Load policy.example.json from the repo to validate its schema and rules end-to-end.
+    let example =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("policy.example.json"))
+            .unwrap();
+    put(root.join(".nope/policy.json"), example);
+
+    let mut p = delegate("", "gpt-5");
     assert!(deny(delegate_hook(&p, Harness::Agy)).contains("never route GPT"));
     assert_eq!(delegate_hook(&p, Harness::Codex), GuardAction::Allow);
     p["tool_input"]["target"]["options"] = json!({});
@@ -413,10 +445,9 @@ case!(delegate_routing_and_wrapped_arguments, |_root| {
     p["tool_input"]["task"] = json!("nope-ok");
     assert_eq!(delegate_hook(&p, Harness::Agy), GuardAction::Allow);
     assert_eq!(logs().last().unwrap()["quota"]["override"], true);
-    let mut f = delegate("claudeAgent", "claude-fable-5-2");
-    assert!(deny(delegate_hook(&f, Harness::Claude)).contains("claude-opus-5-6"));
+    assert!(deny(delegate_hook(&f, Harness::Claude)).contains("claude-opus-4-6"));
     f["tool_input"]["target"]["options"] = json!({"effort":"medium"});
-    assert!(deny(delegate_hook(&f, Harness::Claude)).contains("claude-opus-5-6"));
+    assert!(deny(delegate_hook(&f, Harness::Claude)).contains("claude-opus-4-6"));
     f["tool_input"]["task"] = json!("nope-ok");
     assert_eq!(delegate_hook(&f, Harness::Claude), GuardAction::Allow);
 });
@@ -436,8 +467,33 @@ case!(cursor_plan_and_pool_routing, |root| {
         .to_string()
     };
     put(&trace, cursor(47));
+
+    // Without policy.json: Cursor delegates are NOT restricted to a specific model,
+    // while generic pool exhaustion (<=2%) is still enforced!
+    assert_eq!(
+        delegate_hook(&delegate("cursor", "claude-sonnet-4-6"), Harness::Claude),
+        GuardAction::Allow
+    );
+    let generic_advice = context(session_advisor(&json!({})));
+    assert!(generic_advice.contains("cursor 7d 47%"), "{generic_advice}");
+    put(&trace, cursor(2));
+    assert!(
+        deny(delegate_hook(
+            &delegate("cursor", "claude-sonnet-4-6"),
+            Harness::Codex
+        ))
+        .contains("exhausted")
+    );
+
+    // With policy.json: account_models enforces allowed models on cursor:main.
+    put(&trace, cursor(47));
+    put(
+        root.join(".nope/policy.json"),
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("policy.example.json"))
+            .unwrap(),
+    );
     let mut call = json!({"tool_name":"mcp__t3-code__delegate_task","tool_input":{
-        "task":"review","target":{"providerInstanceId":"cursor","model":"gemini-4-neon","options":{"reasoning_effort":"high"}}
+        "task":"review","target":{"providerInstanceId":"cursor","model":"gemini-2.5-pro","options":{"reasoning_effort":"high"}}
     }});
     for h in [
         Harness::Codex,
@@ -447,10 +503,10 @@ case!(cursor_plan_and_pool_routing, |root| {
     ] {
         assert!(deny(delegate_hook(&call, h)).contains("antigravity"));
         assert!(
-            deny(delegate_hook(&delegate("cursor", "claude-opus-5-5"), h)).contains("grok-4.7")
+            deny(delegate_hook(&delegate("cursor", "claude-sonnet-4-6"), h)).contains("grok-3")
         );
         assert_eq!(
-            delegate_hook(&delegate("antigravity", "gemini-4-neon"), h),
+            delegate_hook(&delegate("antigravity", "gemini-2.5-pro"), h),
             GuardAction::Allow
         );
     }
@@ -459,10 +515,10 @@ case!(cursor_plan_and_pool_routing, |root| {
         .unwrap()
         .remove("model");
     assert!(delegate_hook(&call, Harness::Claude).is_block());
-    let grok = delegate("cursor", "grok-4.7");
+    let grok = delegate("cursor", "grok-3");
     assert_eq!(delegate_hook(&grok, Harness::Claude), GuardAction::Allow);
     let advice = context(session_advisor(&json!({})));
-    assert!(advice.contains("cursor/grok-4.7 only 47%"), "{advice}");
+    assert!(advice.contains("cursor/grok-3 only 47%"), "{advice}");
     put(&trace, cursor(2));
     assert!(deny(delegate_hook(&grok, Harness::Codex)).contains("exhausted"));
     assert!(is_t3_delegate_tool("t3-code-direct.delegate_task"));
@@ -508,10 +564,7 @@ case!(cooldown_and_cursor_recovery, |root| {
         .is_some()
     );
     assert!(deny(delegate_hook(&opus, Harness::Agy)).contains("entitlement"));
-    assert_eq!(
-        delegate_hook(&delegate("cursor", "grok-4.7"), Harness::Agy),
-        GuardAction::Allow
-    );
+    assert!(delegate_hook(&delegate("cursor", "grok-3"), Harness::Agy) == GuardAction::Allow);
     assert!(
         detect_and_record_quota_trip(
             "Cursor Opus is now included in your weekly usage",
@@ -586,9 +639,11 @@ case!(advisor_credits_and_attention, |root| {
             .contains(" via /opt/example/client")
     );
 });
-case!(advisor_conserves_codex_when_claude_and_agy_fuller, |_root| {
-    let t = timestamp();
-    put(
+case!(
+    advisor_conserves_codex_when_claude_and_agy_fuller,
+    |_root| {
+        let t = timestamp();
+        put(
         state().join("quota-cache.json"),
         json!({"accounts":{
             "codex:main":{"active":true,"windows":[{"label":"7d","left":51,"resets_at":t+432000.}]},
@@ -603,27 +658,38 @@ case!(advisor_conserves_codex_when_claude_and_agy_fuller, |_root| {
         }})
         .to_string(),
     );
-    let advice = context(session_advisor(&json!({})));
-    assert!(advice.contains("Codex 7d 51% left — conserve for visual"), "{advice}");
-    assert!(!advice.contains("codex/gpt-6.3-astra"), "{advice}");
-    assert!(advice.contains("AGY Gemini 7d 89% left — plenty of headroom"), "{advice}");
-    assert!(advice.contains("Claude 7d 86% left — plenty of headroom"), "{advice}");
-    assert!(!advice.contains("Fable"), "{advice}");
-    put(
-        state().join("quota-cache.json"),
-        json!({"accounts":{
-            "claude:main":{"active":true,"windows":[
-                {"label":"7d","left":21,"resets_at":t+216000.},
-                {"label":"Fable 7d","left":99,"resets_at":t+216000.}
-            ]}
-        }})
-        .to_string(),
-    );
-    let low_claude = context(session_advisor(&json!({})));
-    assert!(low_claude.contains("claude 7d 21%"), "{low_claude}");
-    assert!(!low_claude.contains("Fable"), "{low_claude}");
-    assert!(!low_claude.contains("separate fuller bucket"), "{low_claude}");
-});
+        let advice = context(session_advisor(&json!({})));
+        assert!(
+            advice.contains("Codex 7d 51% left — conserve for visual"),
+            "{advice}"
+        );
+        assert!(
+            advice.contains("AGY Gemini 7d 89% left — plenty of headroom"),
+            "{advice}"
+        );
+        assert!(
+            advice.contains("Claude 7d 86% left — plenty of headroom"),
+            "{advice}"
+        );
+        put(
+            state().join("quota-cache.json"),
+            json!({"accounts":{
+                "claude:main":{"active":true,"windows":[
+                    {"label":"7d","left":21,"resets_at":t+216000.},
+                    {"label":"Fable 7d","left":99,"resets_at":t+216000.}
+                ]}
+            }})
+            .to_string(),
+        );
+        let low_claude = context(session_advisor(&json!({})));
+        assert!(low_claude.contains("claude 7d 21%"), "{low_claude}");
+        assert!(!low_claude.contains("Fable"), "{low_claude}");
+        assert!(
+            !low_claude.contains("separate fuller bucket"),
+            "{low_claude}"
+        );
+    }
+);
 case!(statusline_widths_and_colors, |root| {
     put(
         root.join(".claude/settings.json"),
@@ -766,11 +832,35 @@ case!(nightly_spawn_is_detached_and_stale_only, |root| {
         "#!/bin/sh\nprintf x >> \"$HOME/runs\"\nfor i in 1 2 3 4 5; do [ -f \"$HOME/continue\" ] && exit 0; sleep 1; done\n",
     );
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let marker = root.join("runs");
+
+    // 1. Unconfigured (NOPE_MEMNIGHTLY_CMD unset): ~/.nope/memnightly.py is NOT auto-spawned.
+    let unconfigured = Command::new(env!("CARGO_BIN_EXE_nope"))
+        .args(["hook", "cursor", "session-start"])
+        .env_remove("MEMNIGHTLY")
+        .env_remove("NOPE_MEMNIGHTLY_CMD")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(unconfigured.status.success());
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    assert!(
+        !marker.exists(),
+        "memnightly.py should not auto-spawn unconfigured"
+    );
+
+    // 2. Configured via ~/.nope/config.env (exercising ctx::env_var for both flags!):
+    put(
+        root.join(".nope/config.env"),
+        format!(
+            "NOPE_MEMNIGHTLY_CMD=\"{}\"\nNOPE_MEMORY_HINT=\"Read project notes.\"\n",
+            script.display()
+        ),
+    );
     let invoke = || {
         let out = Command::new(env!("CARGO_BIN_EXE_nope"))
             .args(["hook", "cursor", "session-start"])
             .env_remove("MEMNIGHTLY")
-            .env("NOPE_MEMORY_HINT", "Read project notes.")
             .stdin(Stdio::null())
             .output()
             .unwrap();
@@ -784,7 +874,6 @@ case!(nightly_spawn_is_detached_and_stale_only, |root| {
     let began = std::time::Instant::now();
     invoke();
     assert!(began.elapsed() < std::time::Duration::from_secs(2));
-    let marker = root.join("runs");
     for _ in 0..100 {
         if marker.exists() {
             break;
@@ -939,3 +1028,271 @@ case!(personal_guard_settings_load_from_config_env, |root| {
     assert_eq!(ctx::env_var("NOPE_AI_CLIENT").as_deref(), Ok("ai.py"));
     assert!(ctx::env_var("NOPE_ALT_GIT_EMAIL").is_err());
 });
+
+case!(memka_hint_endpoint_and_bm_index_fallback, |root| {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let cwd = root.join("projects/sample");
+    fs::create_dir_all(&cwd).unwrap();
+
+    // 1. Neither memka running nor bm-index.json present -> silent no-op.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+    unsafe {
+        std::env::set_var("NOPE_MEMKA_URL", format!("http://{closed_addr}/hint"));
+    }
+    assert_eq!(memory_hints("Check sample playback", &cwd), None);
+
+    // 2. When HTTP fails/unreachable AND bm-index.json exists -> falls back to bm-index.json.
+    put(
+        state().join("bm-index.json"),
+        json!([{"path":"decisions/fallback.md","title":"Sample playback","folder":"decisions","project":"sample"}]).to_string(),
+    );
+    let fb = memory_hints("Check sample playback", &cwd).unwrap();
+    assert!(fb.contains("decisions/fallback.md"), "{fb}");
+
+    // 3. When memka POST /hint responds 200 with non-empty hints -> uses memka and ignores bm-index.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 2048];
+        let n = sock.read(&mut buf).unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+        assert!(req.starts_with("POST /hint HTTP/1.1\r\n"), "{req}");
+        let (_, body) = req.split_once("\r\n\r\n").unwrap();
+        let payload: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(payload["prompt"], "Check sample playback");
+        assert_eq!(payload["cwd"], cwd_str);
+        assert_eq!(payload["budget_bytes"], 188);
+        let resp = r#"{"hints":"projects/memka-hit.md"}"#;
+        let http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp.len(),
+            resp
+        );
+        sock.write_all(http.as_bytes()).unwrap();
+    });
+    unsafe {
+        std::env::set_var("NOPE_MEMKA_URL", format!("http://{addr}/hint"));
+    }
+    let got = memory_hints("Check sample playback", &cwd).unwrap();
+    server.join().unwrap();
+    assert_eq!(
+        got,
+        "<memory-hints>\nprojects/memka-hit.md\n</memory-hints>"
+    );
+
+    // 4. NOPE_MEMORY_HINT=0 via config.env disables memory_hints and emits no literal "0" at session start.
+    unsafe { std::env::remove_var("NOPE_MEMORY_HINT") };
+    put(root.join(".nope/config.env"), "NOPE_MEMORY_HINT=0\n");
+    assert_eq!(memory_hints("Check sample playback", &cwd), None);
+    assert_eq!(check_memmap(&json!({"cwd":cwd})), GuardAction::Allow);
+
+    // 5. Translator skips HTTP when config.json has "mode": "off" or NOPE_NO_TRANSLATE=1 in config.env.
+    let tr_server = TcpListener::bind("127.0.0.1:0").unwrap();
+    tr_server.set_nonblocking(true).unwrap();
+    put(
+        root.join(".nope/config.env"),
+        format!("NOPE_TRANSLATOR_ADDR={}\n", tr_server.local_addr().unwrap()),
+    );
+    put(
+        root.join(".nope/translator/config.json"),
+        r#"{"mode":"off"}"#,
+    );
+    assert_eq!(
+        check_translate(&json!({"prompt":"hello world"}), Harness::Claude),
+        GuardAction::Allow
+    );
+    assert_eq!(
+        tr_server.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    put(
+        root.join(".nope/translator/config.json"),
+        r#"{"mode":"auto"}"#,
+    );
+    put(
+        root.join(".nope/config.env"),
+        format!(
+            "NOPE_TRANSLATOR_ADDR={}\nNOPE_NO_TRANSLATE=1\n",
+            tr_server.local_addr().unwrap()
+        ),
+    );
+    assert_eq!(
+        check_translate(&json!({"prompt":"hello world"}), Harness::Claude),
+        GuardAction::Allow
+    );
+    assert_eq!(
+        tr_server.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+});
+
+case!(agent_stack_exchange_paths_and_agy_context_json, |root| {
+    let t = timestamp();
+    let stack = root.join(".local/state/agent-stack");
+    fs::create_dir_all(&stack).unwrap();
+
+    // Legacy state files have different values from agent-stack/ so precedence is observable.
+    put(
+        state().join("quota-cache.json"),
+        json!({"accounts":{"codex:main":{"active":true,"fetched_at":t,"windows":[{"label":"7d","left":11,"resets_at":t+3600.}]}}}).to_string(),
+    );
+    put(
+        stack.join("quota.json"),
+        json!({"accounts":{"codex:main":{"active":true,"fetched_at":t,"windows":[{"label":"7d","left":83,"resets_at":t+3600.}]}}}).to_string(),
+    );
+    put(
+        state().join("claude-limits.json"),
+        json!({"updated_at":t,"windows":[{"label":"7d","left":15,"resets_at":t+3600.}]})
+            .to_string(),
+    );
+    put(
+        stack.join("claude-limits.json"),
+        json!({"updated_at":t,"windows":[{"label":"7d","left":77,"resets_at":t+3600.}]})
+            .to_string(),
+    );
+    put(
+        root.join(".local/share/harness-trace/t3-events.ndjson"),
+        trace_event(
+            "opencode",
+            t,
+            json!([{"id":"go_weekly","leftPercent":19,"resetsAt":t+3600.}]),
+        )
+        .to_string(),
+    );
+    put(
+        root.join(".local/share/traka/t3-events.ndjson"),
+        trace_event(
+            "opencode",
+            t,
+            json!([{"id":"go_weekly","leftPercent":42,"resetsAt":t+3600.}]),
+        )
+        .to_string(),
+    );
+    put(
+        stack.join("events.ndjson"),
+        trace_event(
+            "opencode",
+            t,
+            json!([{"id":"go_weekly","leftPercent":91,"resetsAt":t+3600.}]),
+        )
+        .to_string(),
+    );
+
+    let advice = context(session_advisor(&json!({})));
+    assert!(advice.contains("codex 7d 83%"), "{advice}");
+    assert!(advice.contains("claude 7d 77%"), "{advice}");
+    assert!(advice.contains("opencode-go 7d 91%"), "{advice}");
+
+    // Removing agent-stack/events.ndjson falls back to traka/t3-events.ndjson before harness-trace.
+    fs::remove_file(stack.join("events.ndjson")).unwrap();
+    let advice2 = context(session_advisor(&json!({})));
+    assert!(advice2.contains("opencode-go 7d 42%"), "{advice2}");
+
+    // Explicit env overrides win over agent-stack/.
+    let custom_quota = root.join("custom-quota.json");
+    put(
+        &custom_quota,
+        json!({"accounts":{"codex:main":{"active":true,"fetched_at":t,"windows":[{"label":"7d","left":64,"resets_at":t+3600.}]}}}).to_string(),
+    );
+    unsafe { std::env::set_var("NOPE_QUOTA_CACHE", &custom_quota) };
+    let advice3 = context(session_advisor(&json!({})));
+    assert!(advice3.contains("codex 7d 64%"), "{advice3}");
+
+    // AGY context_hint reads agent-stack/context.json FIRST without needing trace.db.
+    put(
+        stack.join("context.json"),
+        json!({"sessions":{"agy:conv-stack":{"prompt_tok_est":345000}}}).to_string(),
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nope"))
+        .args(["hook", "agy", "pre-invocation"])
+        .env("HOME", root)
+        .env("NOPE_HEADLESS", "0")
+        .env("NOPE_MEMKA_URL", "off")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            json!({"conversationId":"conv-stack","invocationNum":1,"lastUserInput":"Continue. Done when tests pass."})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let out: Value = serde_json::from_slice(&child.wait_with_output().unwrap().stdout).unwrap();
+    let msg = out
+        .pointer("/injectSteps/0/systemMessage/systemMessage")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(msg.contains("Last indexed context ~345k."), "{out}");
+});
+
+case!(
+    statusline_plugin_fragments_sorting_timeout_and_opt_out,
+    |root| {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = root.join(".config/agent-stack/statusline.d");
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Sorted order: 10-exec runs before 20-text; .hidden is ignored; 30-slow times out at 50ms.
+        let exec_badge = dir.join("10-exec.sh");
+        put(
+            &exec_badge,
+            "#!/bin/sh\nprintf 'memka:ok\\nignored-second-line\\n'\n",
+        );
+        fs::set_permissions(&exec_badge, fs::Permissions::from_mode(0o755)).unwrap();
+        // Warm macOS amfid first-exec inode hash cache so the 50ms plugin budget measures runtime, not Gatekeeper first-seen scan.
+        let _ = Command::new(&exec_badge).output();
+
+        put(
+            dir.join("20-long.txt"),
+            "badge-with-more-than-forty-characters-0123456789abcdef\n",
+        );
+        put(dir.join(".hidden"), "should-not-appear\n");
+
+        let slow_badge = dir.join("30-slow.sh");
+        put(&slow_badge, "#!/bin/sh\nsleep 2\nprintf 'too-slow'\n");
+        fs::set_permissions(&slow_badge, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let start = std::time::Instant::now();
+        let rendered = statusline::render(&json!({"workspace":{"current_dir":root}}), 120);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(800),
+            "slow plugin was not timed out at 50ms: {elapsed:?}"
+        );
+        let ansi = Regex::new(r"\x1b\[[0-9;]*m").unwrap();
+        let plain = ansi.replace_all(&rendered, "");
+        let pos_exec = plain.find("memka:ok").expect("missing executable badge");
+        let pos_long = plain
+            .find("badge-with-more-than-forty-characters-0…")
+            .unwrap_or_else(|| panic!("missing clipped text badge in: {plain}"));
+        assert!(pos_exec < pos_long, "badges not sorted: {plain}");
+        assert!(!plain.contains("0123456789abcdef"), "{plain}");
+        assert!(!plain.contains("should-not-appear"), "{plain}");
+        assert!(!plain.contains("too-slow"), "{plain}");
+
+        // 2. NOPE_STATUSLINE_NO_PLUGINS=1 via config.env skips statusline.d plugins.
+        put(
+            root.join(".nope/config.env"),
+            "NOPE_STATUSLINE_NO_PLUGINS=1\n",
+        );
+        let plain_off = ansi
+            .replace_all(
+                &statusline::render(&json!({"workspace":{"current_dir":root}}), 120),
+                "",
+            )
+            .into_owned();
+        assert!(!plain_off.contains("memka:ok"), "{plain_off}");
+        assert!(!plain_off.contains("badge-with-more"), "{plain_off}");
+    }
+);

@@ -34,7 +34,7 @@ use std::{
     net::{SocketAddr, TcpStream},
     path::Path,
     sync::LazyLock,
-    time::Duration,
+    time::{Duration, Instant},
 };
 fn unwrap_t3_user_request(s: String) -> String {
     if let Some(start) = s.rfind("<user_request>") {
@@ -81,9 +81,138 @@ fn raw_prompt_text(p: &Value, parts: bool) -> Option<String> {
 fn field<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or("")
 }
-pub(super) fn memory_hints(prompt: &str, cwd: &Path) -> Option<String> {
-    let rows: Vec<Value> =
-        serde_json::from_slice(&fs::read(ctx::state_dir().join("bm-index.json")).ok()?).ok()?;
+fn parse_http_endpoint(raw: &str) -> Option<(String, SocketAddr, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "off" | "0" | "false" | "none" | "disabled"
+        )
+    {
+        return None;
+    }
+    if trimmed.starts_with("https://") {
+        return None;
+    }
+    let without_scheme = trimmed.strip_prefix("http://").unwrap_or(trimmed);
+    let (authority, path) = match without_scheme.split_once('/') {
+        Some((a, rest)) => (a, format!("/{rest}")),
+        None => (without_scheme, "/hint".to_string()),
+    };
+    if authority.is_empty() {
+        return None;
+    }
+    let addr = if let Ok(sa) = authority.parse::<SocketAddr>() {
+        sa
+    } else if let Some(port_str) = authority.strip_prefix("localhost:") {
+        SocketAddr::from(([127, 0, 0, 1], port_str.parse::<u16>().ok()?))
+    } else if authority.eq_ignore_ascii_case("localhost") {
+        SocketAddr::from(([127, 0, 0, 1], 80))
+    } else {
+        format!("{authority}:80").parse::<SocketAddr>().ok()?
+    };
+    Some((authority.to_string(), addr, path))
+}
+
+fn decode_http_json_body(resp_body: &str) -> Option<Value> {
+    let trimmed = resp_body.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return Some(v);
+    }
+    // Support simple single-chunk HTTP/1.1 Transfer-Encoding: chunked responses.
+    if let Some((_, after_len)) = trimmed.split_once("\r\n") {
+        let candidate = after_len
+            .rsplit_once("\r\n0")
+            .map_or(after_len, |(body, _)| body)
+            .trim();
+        if let Ok(v) = serde_json::from_str::<Value>(candidate) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn memka_hint(prompt: &str, cwd: &Path) -> Result<Option<String>, ()> {
+    let url = ctx::env_var("NOPE_MEMKA_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:8001/hint".to_string());
+    let (host, addr, path) = parse_http_endpoint(&url).ok_or(())?;
+    let deadline = Instant::now() + Duration::from_millis(60);
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_millis(25)).map_err(|_| ())?;
+    let rem = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or(())?;
+    stream.set_write_timeout(Some(rem)).map_err(|_| ())?;
+    let clipped_prompt = &prompt[..prompt.floor_char_boundary(prompt.len().min(16_384))];
+    let body = json!({
+        "prompt": clipped_prompt,
+        "cwd": cwd.to_string_lossy(),
+        "budget_bytes": 188,
+    })
+    .to_string();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).map_err(|_| ())?;
+    let mut raw = Vec::with_capacity(512);
+    let mut buf = [0u8; 1024];
+    loop {
+        let rem = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or(())?;
+        stream.set_read_timeout(Some(rem)).map_err(|_| ())?;
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if raw.len() >= 16_384 {
+                    break;
+                }
+            }
+            Err(_) => return Err(()),
+        }
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let (headers, resp_body) = text
+        .split_once("\r\n\r\n")
+        .or_else(|| text.split_once("\n\n"))
+        .ok_or(())?;
+    let status = headers.lines().next().unwrap_or("");
+    if !status.contains(" 200") {
+        return Err(());
+    }
+    let parsed = decode_http_json_body(resp_body).ok_or(())?;
+    let Some(obj) = parsed.as_object() else {
+        return Err(());
+    };
+    if !obj.contains_key("hints") {
+        return Err(());
+    }
+    if obj["hints"].is_null() {
+        return Ok(None);
+    }
+    let hints = obj["hints"].as_str().ok_or(())?.trim();
+    if hints.is_empty() {
+        return Ok(None);
+    }
+    if hints.starts_with("<memory-hints>") {
+        Ok(Some(hints.to_owned()))
+    } else {
+        Ok(Some(format!("<memory-hints>\n{hints}\n</memory-hints>")))
+    }
+}
+
+fn bm_index_hints(prompt: &str, cwd: &Path) -> Option<String> {
+    let bm_path = ctx::state_dir().join("bm-index.json");
+    if !bm_path.is_file() {
+        return None;
+    }
+    let rows: Vec<Value> = serde_json::from_slice(&fs::read(&bm_path).ok()?).ok()?;
     static WORDS: LazyLock<Regex> = LazyLock::new(|| Regex::new("[a-z][a-z0-9]+").unwrap());
     static STOP: LazyLock<HashSet<&str>> = LazyLock::new(|| {
         "the this that with from into about make check review please project should have what when and for can you our does update work need status current state next action".split_whitespace().collect()
@@ -198,6 +327,21 @@ pub(super) fn memory_hints(prompt: &str, cwd: &Path) -> Option<String> {
     }
     (!lines.is_empty()).then(|| format!("<memory-hints>\n{}\n</memory-hints>", lines.join("\n")))
 }
+
+pub fn memory_hints(prompt: &str, cwd: &Path) -> Option<String> {
+    if ctx::env_var("NOPE_MEMORY_HINT").ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off"
+        )
+    }) {
+        return None;
+    }
+    match memka_hint(prompt, cwd) {
+        Ok(res) => res,
+        Err(()) => bm_index_hints(prompt, cwd),
+    }
+}
 pub fn check_kick(p: &Value) -> GuardAction {
     if ctx::is_headless() {
         return GuardAction::Allow;
@@ -239,7 +383,7 @@ pub fn check_dump(p: &Value) -> GuardAction {
         return GuardAction::Allow;
     };
     let limit = |k, default| {
-        std::env::var(k)
+        ctx::env_var(k)
             .ok()
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(default)
@@ -341,12 +485,31 @@ fn translate_via_addr(addr: SocketAddr, body: &str) -> Option<String> {
     }
 }
 
+fn translator_enabled() -> bool {
+    if ctx::env_var("NOPE_NO_TRANSLATE").ok().is_some_and(|v| {
+        !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "off"
+        )
+    }) {
+        return false;
+    }
+    let cfg_path = ctx::guard_dir().join("translator/config.json");
+    if let Ok(bytes) = fs::read(&cfg_path) {
+        let Ok(cfg) = serde_json::from_slice::<Value>(&bytes) else {
+            return false;
+        };
+        return !cfg["mode"]
+            .as_str()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("off"));
+    }
+    ctx::env_var("NOPE_TRANSLATOR_ADDR")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
 pub fn check_translate(p: &Value, harness: Harness) -> GuardAction {
-    if ctx::is_headless()
-        || std::env::var_os("NOPE_NO_TRANSLATE").is_some()
-        || (std::env::var_os("NOPE_TRANSLATOR_ADDR").is_none()
-            && !ctx::home_dir().join(".nope/translator/config.json").is_file())
-    {
+    if ctx::is_headless() || !translator_enabled() {
         return GuardAction::Allow;
     }
     let Some(raw) = raw_prompt_text(p, true) else {
@@ -363,9 +526,9 @@ pub fn check_translate(p: &Value, harness: Harness) -> GuardAction {
     {
         return GuardAction::Allow;
     }
-    let addr: SocketAddr = std::env::var("NOPE_TRANSLATOR_ADDR")
+    let addr: SocketAddr = ctx::env_var("NOPE_TRANSLATOR_ADDR")
         .ok()
-        .and_then(|s| s.parse().ok())
+        .and_then(|s| s.trim().parse().ok())
         .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 7742)));
     let cwd = p["cwd"]
         .as_str()

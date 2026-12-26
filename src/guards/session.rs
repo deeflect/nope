@@ -229,19 +229,43 @@ fn detach(c: &mut Command) {
     let _ = c.spawn();
 }
 pub fn check_memmap(p: &Value) -> GuardAction {
-    let hint = std::env::var("NOPE_MEMORY_HINT").unwrap_or_default();
+    let raw_hint = ctx::env_var("NOPE_MEMORY_HINT").unwrap_or_default();
+    let trimmed_hint = raw_hint.trim();
+    let hints_disabled = matches!(
+        trimmed_hint.to_ascii_lowercase().as_str(),
+        "0" | "false" | "off"
+    );
+    let hint = if hints_disabled
+        || matches!(
+            trimmed_hint.to_ascii_lowercase().as_str(),
+            "" | "1" | "true" | "on"
+        ) {
+        ""
+    } else {
+        trimmed_hint
+    };
     let dir = ctx::state_dir().join("memnightly");
-    let script = ctx::guard_dir().join("memnightly.py");
     if !ctx::is_headless()
-        && script.is_file()
+        && let Ok(cmd_str) = ctx::env_var("NOPE_MEMNIGHTLY_CMD")
+        && !cmd_str.trim().is_empty()
         && std::env::var_os("MEMNIGHTLY").is_none_or(|s| s.is_empty())
         && (stale(&dir.join("stamp"), 72000) || dir.join("retry.json").exists())
         && stale(&dir.join("last-try"), 7200)
     {
-        detach(&mut Command::new(script));
+        let parts = super::privacy::split_shell(cmd_str.trim(), false)
+            .unwrap_or_else(|| vec![cmd_str.trim().to_string()]);
+        if let Some((first, rest)) = parts.split_first() {
+            let prog = ctx::expand_tilde(first);
+            if !prog.to_string_lossy().contains('/') || prog.is_file() {
+                let mut cmd = Command::new(prog);
+                cmd.args(rest);
+                detach(&mut cmd);
+            }
+        }
     }
     // A first prompt is normally delivered separately. Some adapters include it at startup.
     if !ctx::is_headless()
+        && !hints_disabled
         && let Some(prompt) = super::prompt::prompt_text(p, false)
     {
         let sid = ctx::session_id(p);
@@ -249,17 +273,17 @@ pub fn check_memmap(p: &Value) -> GuardAction {
             && ctx::claim_once(&format!("memhint.{sid}"))
             && let Some(h) = super::prompt::memory_hints(&prompt, &ctx::cwd(p))
         {
-            return GuardAction::Context(if hint.trim().is_empty() {
+            return GuardAction::Context(if hint.is_empty() {
                 h
             } else {
                 format!("{hint}\n{h}")
             });
         }
     }
-    if hint.trim().is_empty() {
+    if hint.is_empty() {
         GuardAction::Allow
     } else {
-        GuardAction::Context(hint)
+        GuardAction::Context(hint.to_string())
     }
 }
 pub fn check_cursor_rules(_: &Value) -> GuardAction {
@@ -913,7 +937,10 @@ mod tests {
 
     #[test]
     fn excerpt_prints_an_early_next_action_once() {
-        let body = format!("# H\n\n## Next action\n- do it\n\n## Notes\n{}", "x ".repeat(1500));
+        let body = format!(
+            "# H\n\n## Next action\n- do it\n\n## Notes\n{}",
+            "x ".repeat(1500)
+        );
         let out = excerpt(&body);
         assert_eq!(out.matches("## Next action").count(), 1, "{out}");
         assert!(out.contains("- do it") && out.starts_with("# H"));

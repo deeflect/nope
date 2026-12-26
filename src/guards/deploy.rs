@@ -34,12 +34,123 @@ fn positionals<'a>(args: &'a [String], valued: &[&str]) -> Vec<&'a str> {
     }
     out
 }
-fn on_path(name: &str) -> Option<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH")?)
+fn symlink_repo_on_path(name: &str) -> Option<PathBuf> {
+    let candidate = std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|d| d.join(name))
-        .find(|p| p.is_file())?
-        .canonicalize()
-        .ok()
+        .find(|p| p.is_file())?;
+    if !std::fs::symlink_metadata(&candidate)
+        .ok()?
+        .file_type()
+        .is_symlink()
+    {
+        return None;
+    }
+    let real = candidate.canonicalize().ok()?;
+    if ["/opt/homebrew/", "/usr/local/", "/home/linuxbrew/"]
+        .iter()
+        .any(|p| real.to_string_lossy().starts_with(p))
+    {
+        return None;
+    }
+    ctx::find_git_root_fast(&real)
+}
+fn glob_match(pat: &str, text: &str) -> bool {
+    if !pat.contains('*') {
+        return pat == text;
+    }
+    let parts: Vec<&str> = pat.split('*').collect();
+    let mut rem = text;
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if idx == 0 {
+            let Some(rest) = rem.strip_prefix(part) else {
+                return false;
+            };
+            rem = rest;
+        } else if idx == parts.len() - 1 {
+            return rem.ends_with(part);
+        } else {
+            let Some(pos) = rem.find(part) else {
+                return false;
+            };
+            rem = &rem[pos + part.len()..];
+        }
+    }
+    true
+}
+fn token_match(pat: &str, tok: &str) -> bool {
+    glob_match(pat, tok) || tok.rsplit('/').next().is_some_and(|b| glob_match(pat, b))
+}
+fn seq_match(pats: &[&str], seq: &[&str]) -> bool {
+    !pats.is_empty()
+        && seq.len() >= pats.len()
+        && pats.iter().zip(seq).all(|(p, t)| token_match(p, t))
+}
+fn configured_deploy_target(
+    full: &str,
+    head: &str,
+    args: &[String],
+    pos: &[&str],
+    cwd: &Path,
+) -> Option<(PathBuf, Vec<String>)> {
+    let raw = ctx::env_var("NOPE_DEPLOY_COMMANDS").ok()?;
+    let mut seq_head = Vec::with_capacity(1 + pos.len());
+    seq_head.push(head);
+    seq_head.extend_from_slice(pos);
+    let mut seq_full = Vec::with_capacity(1 + pos.len());
+    seq_full.push(full);
+    seq_full.extend_from_slice(pos);
+    let is_interp = re!(r"^(?:python[\d.]*|node|ruby|perl)$").is_match(head);
+    for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let pats: Vec<&str> = entry.split_whitespace().collect();
+        if pats.is_empty() {
+            continue;
+        }
+        let via_cmd = seq_match(&pats, &seq_head) || seq_match(&pats, &seq_full);
+        let via_script = !via_cmd && is_interp && !pos.is_empty() && seq_match(&pats, pos);
+        if !via_cmd && !via_script {
+            continue;
+        }
+        if let Some(d) = value(args, &["--cwd", "-C", "--dir", "--prefix"]) {
+            return Some((cwd.join(ctx::expand_tilde(d)), vec![".".into()]));
+        }
+        if via_script {
+            let script = cwd.join(ctx::expand_tilde(pos[0]));
+            if script.is_file()
+                && let Some(repo) = ctx::find_git_root_fast(&script)
+            {
+                let dir = if cwd.starts_with(&repo) {
+                    cwd.to_path_buf()
+                } else {
+                    repo
+                };
+                return Some((dir, vec![".".into()]));
+            }
+            return Some((cwd.to_path_buf(), vec![".".into()]));
+        }
+        if !full.contains('/')
+            && let Some(repo) = symlink_repo_on_path(head)
+        {
+            return Some((repo, vec![".".into()]));
+        }
+        if full.contains('/') {
+            let file = cwd.join(ctx::expand_tilde(full));
+            if file.is_file()
+                && let Some(repo) = ctx::find_git_root_fast(&file)
+            {
+                let dir = if cwd.starts_with(&repo) {
+                    cwd.to_path_buf()
+                } else {
+                    repo
+                };
+                return Some((dir, vec![".".into()]));
+            }
+        }
+        return Some((cwd.to_path_buf(), vec![".".into()]));
+    }
+    None
 }
 fn deploy_script(name: &str) -> bool {
     let tokens: Vec<&str> = name.split([':', '-', '_', '.']).collect();
@@ -81,16 +192,6 @@ fn not_shipped(rel: &str) -> bool {
             (_, Some(ext)) => !rel.contains('/') && rel.ends_with(ext),
             _ => rel == *e,
         })
-}
-/// Pathspecs for the files `os eco sync` ships, read from eco_cli.py's FILES tuple.
-fn eco_files(repo: &Path) -> Option<Vec<String>> {
-    let src = std::fs::read_to_string(repo.join("tools/eco_cli.py")).ok()?;
-    let tuple = re!(r"(?ms)^FILES = \((.*?)\)").captures(&src)?;
-    let files: Vec<String> = re!(r#""([^"]+)""#)
-        .captures_iter(&tuple[1])
-        .map(|c| format!(":(literal){}", &c[1]))
-        .collect();
-    (!files.is_empty()).then_some(files)
 }
 /// A build folder outside the current one was built from the repo around it; check that repo whole.
 fn repo_of(dir: &Path) -> PathBuf {
@@ -261,27 +362,6 @@ fn target(full: &str, head: &str, args: &[String], cwd: &Path) -> Option<(PathBu
                     .is_none_or(|s| *s == "deploy" || cwd.join(s).is_dir()))
             .then(|| here(value(args, &["--cwd"])))
         }
-        // Workstation CLIs that copy their own repo to the Mini.
-        "mini-agent" if pos.first() == Some(&"install") => {
-            let repo = ctx::find_git_root_fast(&on_path(head)?)?;
-            Some((repo, vec![".".into()]))
-        }
-        "os" if pos.starts_with(&["eco", "sync"]) => {
-            let repo = ctx::find_git_root_fast(&on_path(head)?)?;
-            // The exact files the sync rsyncs; the folders they sit in if the list cannot be read.
-            let specs = eco_files(&repo).unwrap_or_else(|| {
-                [
-                    "ecosystem.toml",
-                    "VOICE.md",
-                    "voices",
-                    "tools",
-                    ":(glob)jobs/*.py",
-                ]
-                .map(String::from)
-                .to_vec()
-            });
-            Some((repo, specs))
-        }
         // `source x.sh` and `. x.sh` run the script in this shell; `cat x.sh | bash` arrives as `. x.sh`.
         "sh" | "bash" | "zsh" | "dash" | "ksh" | "source" | "." => {
             // `-o pipefail`, `-euo pipefail` and `--rcfile f` take the next word as their value.
@@ -326,13 +406,7 @@ fn target(full: &str, head: &str, args: &[String], cwd: &Path) -> Option<(PathBu
             };
             Some((dir, vec![".".into()]))
         }
-        h if re!(r"^python[\d.]*$").is_match(h)
-            && args.first().is_some_and(|s| s.ends_with("site_release.py"))
-            && args.get(1).is_some_and(|s| s == "deploy") =>
-        {
-            Some(here(None))
-        }
-        _ => None,
+        _ => configured_deploy_target(full, head, args, &pos, cwd),
     }
 }
 /// Deny a production deploy whose folder has uncommitted or untracked, non-ignored files.
@@ -476,8 +550,16 @@ fn dirty(dir: &Path, specs: &[String], lost: Option<(&str, &str)>) -> Option<Str
             " (`{shown}` did not resolve, so the repo around the last known folder was checked)"
         )
     });
+    let wt_hint = {
+        let roots = ctx::worktree_roots();
+        if roots.is_empty() {
+            String::new()
+        } else {
+            format!(" in {}/", roots[0])
+        }
+    };
     Some(format!(
-        "{PREFIX}: {} uncommitted path(s) in {shown}{unknown}: {}{more}. Commit it on a branch, or deploy from a clean worktree of the release branch in /Volumes/dee/Coding/.worktrees/ (then merge back into main/master and git worktree remove it).",
+        "{PREFIX}: {} uncommitted path(s) in {shown}{unknown}: {}{more}. Commit it on a branch, or deploy from a clean worktree of the release branch{wt_hint} (then merge back into main/master and git worktree remove it).",
         paths.len(),
         paths[..paths.len().min(5)].join(", ")
     ))

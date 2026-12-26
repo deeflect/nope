@@ -1,4 +1,3 @@
-const MAIN_MSG: &str = r##"BLOCKED by nope: Fable and Mythos are main-only, never a subagent. Re-send with the tier's own model (drop `model`) or model=opus."##;
 const FORK_MSG: &str = r##"BLOCKED by nope: subagent_type=fork always runs on the parent model, so it inherits the main model. Use coder/reviewer with model=opus."##;
 const WORKFLOW_MSG: &str = r##"BLOCKED by nope: Workflow agent() call #{n} names no model, so it would inherit the main model. Main orchestrates only: give every agent() a `model` ('haiku' lookups, 'sonnet' research/verify/mechanical, 'opus' implementation/review) or a typed `agentType` (scout, scout-deep, coder, frontend, simple, verify, reviewer)."##;
 const MSG: &str = r##"BLOCKED by nope: {model} on subagent_type={tier} is a tool-calling implementation loop on a scout-tier model — that pattern caused correction spirals. Use the tier's own model (drop the `model` override) or send this to `scout`/`Explore` instead."##;
@@ -82,11 +81,26 @@ pub fn check_tier(p: &Value) -> GuardAction {
         let Some(script) = script.filter(|s| !crate::core::ctx::has_override(s)) else {
             return GuardAction::Allow;
         };
-        if Regex::new(r#"(?i)model\s*:\s*['"\x60][^'"\x60]*(fable|mythos)"#)
-            .unwrap()
-            .is_match(&script)
-        {
-            MAIN_MSG.to_string()
+        let policy = super::quota::load_policy();
+        let banned = policy.as_ref().and_then(|pol| {
+            pol.disallow_models.iter().find(|r| {
+                !r.pattern.is_empty()
+                    && regex::RegexBuilder::new(&format!(
+                        r#"model\s*:\s*['"\x60][^'"\x60]*{}"#,
+                        regex::escape(&r.pattern)
+                    ))
+                    .case_insensitive(true)
+                    .build()
+                    .is_ok_and(|re| re.is_match(&script))
+            })
+        });
+        if let Some(rule) = banned {
+            rule.reason.clone().unwrap_or_else(|| {
+                format!(
+                    "BLOCKED by nope: model matching '{}' is disallowed for subagents by policy. Re-send with the tier's own model (drop `model`) or model=opus.",
+                    rule.pattern
+                )
+            })
         } else {
             let pin = Regex::new(r"\b(model|agentType)\s*:").unwrap();
             let call = Regex::new(r"\bagent\(").unwrap();
@@ -106,10 +120,20 @@ pub fn check_tier(p: &Value) -> GuardAction {
         let kind = tier.to_lowercase();
         let model = obj.get("model").and_then(Value::as_str).map(str::trim);
         let lower = model.unwrap_or("").to_lowercase();
+        let policy = super::quota::load_policy();
         if kind == "fork" {
             FORK_MSG.to_string()
-        } else if lower.contains("fable") || lower.contains("mythos") {
-            MAIN_MSG.to_string()
+        } else if let Some(rule) = policy.as_ref().and_then(|pol| {
+            pol.disallow_models
+                .iter()
+                .find(|r| !r.pattern.is_empty() && lower.contains(&r.pattern.to_lowercase()))
+        }) {
+            rule.reason.clone().unwrap_or_else(|| {
+                format!(
+                    "BLOCKED by nope: model matching '{}' is disallowed for subagents by policy. Re-send with the tier's own model (drop `model`) or model=opus.",
+                    rule.pattern
+                )
+            })
         } else if model.is_none() && matches!(kind.as_str(), "general-purpose" | "plan" | "claude")
         {
             tag = "missing-model-pin";

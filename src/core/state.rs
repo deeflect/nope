@@ -93,8 +93,8 @@ impl StateDb {
             // Keep active long-running sessions from expiring mid-flight.
             if expires_at - now < BASELINE_TTL_SECS / 2 && key.starts_with("baseline") {
                 let _ = self.conn.execute(
-                    "UPDATE kv SET expires_at = ?1 WHERE key = ?2",
-                    params![now.saturating_add(BASELINE_TTL_SECS), key],
+                    "UPDATE kv SET updated_at = ?1, expires_at = ?2 WHERE key = ?3",
+                    params![now, now.saturating_add(BASELINE_TTL_SECS), key],
                 );
             }
             return Ok(Some(val));
@@ -195,19 +195,49 @@ impl StateDb {
         )
     }
 
+    /// Opportunistically expire `baseline.*` and `baseline-roots.*` rows older than 24h.
+    pub fn prune_stale_baselines(&self) -> rusqlite::Result<usize> {
+        let now = Self::now_secs();
+        let cutoff = now - BASELINE_TTL_SECS;
+        let n = self.conn.execute(
+            "DELETE FROM kv
+             WHERE (key GLOB 'baseline.*' OR key GLOB 'baseline-roots.*')
+               AND (expires_at <= ?1 OR updated_at <= ?2)",
+            params![now, cutoff],
+        )?;
+        if n > 0 {
+            let _ = self
+                .conn
+                .prepare("PRAGMA incremental_vacuum(64)")
+                .and_then(|mut s| {
+                    let mut rows = s.raw_query();
+                    while rows.next()?.is_some() {}
+                    Ok(())
+                });
+        }
+        Ok(n)
+    }
+
     pub fn force_gc(&self) -> rusqlite::Result<usize> {
         let now = Self::now_secs();
-        let n = self
-            .conn
-            .execute("DELETE FROM kv WHERE expires_at <= ?1", params![now])?;
+        let baseline_cutoff = now - BASELINE_TTL_SECS;
+        let n = self.conn.execute(
+            "DELETE FROM kv
+             WHERE expires_at <= ?1
+                OR ((key GLOB 'baseline.*' OR key GLOB 'baseline-roots.*') AND updated_at <= ?2)",
+            params![now, baseline_cutoff],
+        )?;
         if n > 0 {
-            // Without this the file stays at its high-water mark (227 MB of mostly dead baselines).
+            // Without this the file stays at its high-water mark (mostly dead baselines).
             // incremental_vacuum frees pages as it is stepped, so drain it.
-            let _ = self.conn.prepare("PRAGMA incremental_vacuum").and_then(|mut s| {
-                let mut rows = s.raw_query();
-                while rows.next()?.is_some() {}
-                Ok(())
-            });
+            let _ = self
+                .conn
+                .prepare("PRAGMA incremental_vacuum")
+                .and_then(|mut s| {
+                    let mut rows = s.raw_query();
+                    while rows.next()?.is_some() {}
+                    Ok(())
+                });
             let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)"); // never waits on readers
         }
         let _ = self.conn.execute(
@@ -216,6 +246,15 @@ impl StateDb {
             params![now.to_string()],
         );
         Ok(n)
+    }
+
+    pub fn vacuum(&self) -> rusqlite::Result<()> {
+        self.conn.execute_batch(
+            "PRAGMA wal_checkpoint(TRUNCATE);
+             PRAGMA auto_vacuum = INCREMENTAL;
+             VACUUM;
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
     }
 
     fn maybe_gc(&self) -> rusqlite::Result<()> {
