@@ -362,11 +362,22 @@ fn response(p: &Value) -> &Value {
         .find_map(|k| truth(&p[k]).then_some(&p[k]))
         .unwrap_or(&p["result"])
 }
+pub(super) fn terminated(p: &Value) -> bool {
+    let res = response(p);
+    res["interrupted"] == true
+        || res["cancelled"] == true
+        || res["canceled"] == true
+        || [res.as_str(), res["output"].as_str(), p["error"].as_str()]
+            .into_iter()
+            .flatten()
+            .any(|s| s.lines().next() == Some("Command was terminated by signal or canceled."))
+}
+
 fn outcome(p: &Value, h: Harness) -> Option<bool> {
     if h == Harness::Claude && p["tool_name"] != "Bash" {
         return None;
     }
-    if truth(&p["error"]) {
+    if truth(&p["error"]) || terminated(p) {
         return Some(false);
     }
     let ti = input(p);
@@ -687,6 +698,11 @@ fn record(db: &StateDb, k: &str, s: &str, kind: &str) -> rusqlite::Result<()> {
 pub fn post_tool(p: &Value, h: Harness) -> GuardAction {
     let ti = input(p);
     let full = ti["command"].as_str().or(ti["cmd"].as_str()).unwrap_or("");
+    if full.contains("xcodebuild")
+        && let Some(passed) = outcome(p, h)
+    {
+        super::post::simulator_result(p, full, passed);
+    }
     // A pipefail pipeline is judged by its check part; its exit code still comes from the whole command.
     let Some(cmd) = (if check_command(full) {
         Some(full)
@@ -744,7 +760,11 @@ pub fn post_tool(p: &Value, h: Harness) -> GuardAction {
         let _ = db.delete(&k);
     }
     if passed == Some(false) {
-        log("fail", "no-successful-check");
+        if terminated(p) {
+            log("unknown", "terminated");
+        } else {
+            log("fail", "no-successful-check");
+        }
         return GuardAction::Allow;
     } else if passed.is_none() && pending.is_none() {
         log("unknown", "no-successful-check");
@@ -1049,6 +1069,84 @@ pub fn check_stop(p: &Value) -> GuardAction {
     }
 }
 
+fn focused_args(argv: &[String], changes: &Changes, root: &Path) -> Option<Vec<String>> {
+    if !matches!(
+        argv.first()?.as_str(),
+        "cargo" | "npm" | "pytest" | "python3" | "vitest"
+    ) || changes.error.is_some()
+        || std::env::current_dir().ok()? != root
+    {
+        return None;
+    }
+    let mut paths = changes
+        .files
+        .iter()
+        .filter_map(|p| p.strip_prefix(root).ok())
+        .filter(|p| p.is_file());
+    let npm = argv.get(..2).is_some_and(|a| a == ["npm", "test"]);
+    let vitest = argv.get(..2).is_some_and(|a| a == ["vitest", "run"]);
+    if npm || vitest {
+        let options = &argv[2..];
+        if !options.is_empty()
+            && !(npm
+                && matches!(options, [sep, workers]
+            if sep == "--" && re!(r"^--maxWorkers=[1-9][0-9]*$").is_match(workers)))
+        {
+            return None;
+        }
+        if !paths.any(|p| {
+            matches!(
+                p.extension().and_then(|e| e.to_str()),
+                Some("js" | "jsx" | "ts" | "tsx")
+            )
+        }) {
+            return None;
+        }
+        let mut flags = vec![];
+        if npm {
+            let pkg: Value = serde_json::from_slice(&fs::read("package.json").ok()?).ok()?;
+            let scripts = &pkg["scripts"];
+            if !matches!(
+                scripts["test"].as_str(),
+                Some("vitest run" | "vitest run --root .")
+            ) || scripts.get("pretest").is_some()
+                || scripts.get("posttest").is_some()
+            {
+                return None;
+            }
+            if options.is_empty() {
+                flags.push("--".to_owned());
+            }
+        }
+        flags.extend(["--changed".to_owned(), "--passWithNoTests".to_owned()]);
+        return Some(flags);
+    }
+    let cargo = argv.get(..2).is_some_and(|a| a == ["cargo", "test"])
+        && argv[2..]
+            .iter()
+            .all(|s| matches!(s.as_str(), "--offline" | "--locked" | "--quiet" | "-q"));
+    let pytest = argv == ["pytest"] || argv == ["python3", "-m", "pytest"];
+    if !cargo && !pytest {
+        return None;
+    }
+    let mut flags = Vec::new();
+    for path in paths {
+        let name = path.file_name()?.to_str()?;
+        if pytest
+            && ((name.starts_with("test_") && name.ends_with(".py")) || name.ends_with("_test.py"))
+        {
+            flags.push(format!("./{}", path.to_str()?));
+        } else if cargo
+            && path.parent() == Some(Path::new("tests"))
+            && let Some(target) = name.strip_suffix(".rs")
+            && re!(r"^[a-zA-Z0-9_]+$").is_match(target)
+        {
+            flags.extend(["--test".to_owned(), target.to_owned()]);
+        }
+    }
+    (!flags.is_empty()).then_some(flags)
+}
+
 pub fn run_check(argv: &[String]) -> i32 {
     let cmd = argv
         .iter()
@@ -1068,6 +1166,7 @@ pub fn run_check(argv: &[String]) -> i32 {
         .or_else(|| std::env::var("CODEX_THREAD_ID").ok());
     let p = json!({"session_id":sid,"cwd":std::env::current_dir().unwrap_or_else(|_|PathBuf::from("."))});
     let root = sid.and_then(|_| check_root(&cmd, &p));
+    let mut focus = None;
     let mut before = None;
     let mut tested = false;
     if let Some(root) = &root
@@ -1075,7 +1174,9 @@ pub fn run_check(argv: &[String]) -> i32 {
         && let Some(k) = proof_key(&db, &p, root)
     {
         // Inspect the tree before locking; without the lock no proof can be recorded.
-        let now = stamp(&gitguard::changes(&db, &p), root);
+        let changes = gitguard::changes(&db, &p);
+        focus = focused_args(argv, &changes, root);
+        let now = stamp(&changes, root);
         if let Some(_lock) = gitguard::state_lock(&p) {
             before = now;
             if let Some(prev) = db
@@ -1092,13 +1193,30 @@ pub fn run_check(argv: &[String]) -> i32 {
             return 2;
         }
     }
-    let status = match Command::new(program).args(args).status() {
+    let execute = |extra: &[String]| Command::new(program).args(args).args(extra).status();
+    let mut failure = "no-successful-check";
+    let result = if let Some(flags) = focus {
+        eprintln!("nope: checking affected tests before the full suite");
+        let pytest = program == "pytest" || program == "python3";
+        match execute(&flags) {
+            // Pytest exit 5 means the selected files collected no tests.
+            Ok(s) if s.success() || (pytest && s.code() == Some(5)) => execute(&[]),
+            other => {
+                failure = "focused-test-failed";
+                other
+            }
+        }
+    } else {
+        execute(&[])
+    };
+    let status = match result {
         Ok(s) => s,
         Err(e) => {
             eprintln!("verify: check could not start: {e}");
             return 127;
         }
     };
+    super::post::simulator_result(&p, &cmd, status.success());
     if let Some(root) = root
         && let Some(db) = ctx::open_state_db()
         && let Some(k) = proof_key(&db, &p, &root)
@@ -1133,14 +1251,12 @@ pub fn run_check(argv: &[String]) -> i32 {
         );
         eprintln!("nope: check passed without matching session and unchanged tree");
     } else {
-        ctx::log_decision(
-            "verify",
-            "fail",
-            "no-successful-check",
-            Some(&p),
-            Some("codex"),
-            None,
-        );
+        let (outcome, reason) = if status.code().is_none() {
+            ("unknown", "terminated")
+        } else {
+            ("fail", failure)
+        };
+        ctx::log_decision("verify", outcome, reason, Some(&p), Some("codex"), None);
     }
     status.code().unwrap_or(1)
 }

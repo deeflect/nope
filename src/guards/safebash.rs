@@ -2286,6 +2286,17 @@ pub fn check(payload: &Value) -> GuardAction {
         .filter(|k| k.starts_with("GIT_AUTHOR_") || k.starts_with("GIT_COMMITTER_"))
         .collect();
     let Some(why) = inspect(&cmd, 0, &session, cwd, env) else {
+        if !escaped && super::post::pause_retry(payload, &cmd) {
+            ctx::log_decision(
+                "loopguard",
+                "deny",
+                "simulator-retry",
+                Some(payload),
+                None,
+                None,
+            );
+            return GuardAction::block("Two simulator test attempts failed or stopped. Broad retries pause for two minutes. Inspect the first failure and check xcrun simctl list devices available. Run the affected test with -only-testing now.".to_owned());
+        }
         return GuardAction::Allow;
     };
     let skill = why == skills::WHY || (escaped && skills::mentioned(&cmd));

@@ -1,4 +1,8 @@
-use super::bigread::{input, truth};
+use super::{
+    bigread::{input, truth},
+    privacy::split_shell,
+    verify,
+};
 use crate::core::{
     ctx,
     event::{GuardAction, Harness},
@@ -49,7 +53,8 @@ fn is_large_output_tool(p: &Value, name: &str) -> bool {
         let ti = input(p);
         let tool = ti["ToolName"].as_str().unwrap_or("");
         return tool == "preview_snapshot"
-            || (tool == "tool_call" && ti["Arguments"]["name"].as_str() == Some("preview_snapshot"));
+            || (tool == "tool_call"
+                && ti["Arguments"]["name"].as_str() == Some("preview_snapshot"));
     }
     false
 }
@@ -68,6 +73,73 @@ fn is_edit_tool(name: &str) -> bool {
             | "replace_file_content"
             | "multi_replace_file_content"
     )
+}
+
+// Match broad simulator retries even when logging flags or the device UUID change.
+fn simulator_key(p: &Value, cmd: &str) -> Option<String> {
+    if !cmd.contains("xcodebuild") || !cmd.contains("Simulator") {
+        return None;
+    }
+    let words = split_shell(cmd, true)?;
+    let args = words.rsplit(|w| w == "&&" || w == ";").next()?;
+    if args.first()?.rsplit('/').next()? != "xcodebuild"
+        || !args.iter().any(|a| a == "test")
+        || args
+            .iter()
+            .any(|a| a.starts_with("-only-testing") || a == "|" || a == "||")
+    {
+        return None;
+    }
+    let flag = |f: &str| args.windows(2).find(|a| a[0] == f).map(|a| a[1].as_str());
+    let platform = flag("-destination")?
+        .split(',')
+        .find(|s| s.contains("Simulator"))?;
+    let scheme = flag("-scheme")?;
+    let project = flag("-project")
+        .or_else(|| flag("-workspace"))
+        .unwrap_or("");
+    let sid = ctx::session_id(p);
+    if sid == "unknown" {
+        return None;
+    }
+    let mut dir = ctx::cwd(p).join(input(p)["workdir"].as_str().unwrap_or(""));
+    for part in words.split(|w| w == "&&" || w == ";") {
+        if let [cd, path] = part
+            && cd == "cd"
+        {
+            dir = dir.join(ctx::expand_tilde(path));
+        }
+    }
+    Some(format!(
+        "sim-retry.{}",
+        ctx::sha256_hex(&json!([sid, dir, project, scheme, platform]).to_string())
+    ))
+}
+
+pub(super) fn simulator_result(p: &Value, cmd: &str, passed: bool) {
+    let Some(key) = simulator_key(p, cmd) else {
+        return;
+    };
+    let Some(db) = ctx::open_state_db() else {
+        return;
+    };
+    if passed {
+        let _ = db.delete(&key);
+    } else if db.get(&key).ok().flatten().is_some() {
+        let _ = db.set(&key, "pause", 120);
+    } else {
+        let _ = db.set(&key, "first", 900);
+    }
+}
+
+pub(super) fn pause_retry(p: &Value, cmd: &str) -> bool {
+    let Some(key) = simulator_key(p, cmd) else {
+        return false;
+    };
+    ctx::open_state_db()
+        .and_then(|db| db.get(&key).ok().flatten())
+        .as_deref()
+        == Some("pause")
 }
 
 fn target_key(p: &Value, name: &str) -> Option<String> {
@@ -164,11 +236,22 @@ pub fn check(p: &Value, h: Harness, explicit_failure: bool) -> GuardAction {
         && let Some(db) = ctx::open_state_db()
     {
         let sid_hash = &ctx::sha256_hex(&sid)[..16];
-        let is_fail = failed(p, explicit_failure);
+        let stopped = verify::terminated(p);
+        let is_fail = failed(p, explicit_failure) || stopped;
         if let Some(target) = target_key(p, name) {
             let t_hash = &ctx::sha256_hex(&target)[..16];
             let fail_key = format!("fail-streak.{sid_hash}.{t_hash}");
-            if is_fail {
+            if stopped {
+                let _ = db.delete(&fail_key);
+                ctx::log_decision(
+                    "loopguard",
+                    "unknown",
+                    "terminated",
+                    Some(p),
+                    Some(h.as_str()),
+                    None,
+                );
+            } else if is_fail {
                 let next = db
                     .get(&fail_key)
                     .ok()

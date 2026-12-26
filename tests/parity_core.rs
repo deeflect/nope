@@ -1231,3 +1231,106 @@ fn pipefail_grep_exit_one_is_no_proof() {
         assert_eq!(!blocked(&p), pass, "case {i}: {cmd}");
     }
 }
+
+#[test]
+fn simulator_retries_are_scoped_and_recover() {
+    if !isolated("simulator_retries_are_scoped_and_recover") {
+        return;
+    }
+    use nope::guards::safebash;
+    let cmd = "xcodebuild test -scheme App -destination 'platform=iOS Simulator,id=A'";
+    let mut p = json!({"conversationId":"sim","tool_name":"run_command",
+        "tool_input":{"command":cmd},"result":"Command was terminated by signal or canceled.\n\nCommand output: ... "});
+    verify::post_tool(&p, Harness::Agy);
+    assert!(!safebash::check(&p).is_block());
+    p["tool_input"]["command"] = json!(format!("{cmd} -quiet"));
+    p["result"] = json!("Command exited with code 65.");
+    verify::post_tool(&p, Harness::Agy);
+    for other in [
+        cmd.replace("App", "Other"),
+        format!("{cmd} -only-testing:App/U"),
+        cmd.replace("test", "build"),
+    ] {
+        p["tool_input"]["command"] = json!(other);
+        assert!(!safebash::check(&p).is_block());
+    }
+    p["tool_input"]["command"] = json!(cmd);
+    assert!(safebash::check(&p).is_block());
+    p["conversationId"] = json!("other");
+    assert!(!safebash::check(&p).is_block());
+    p["conversationId"] = json!("sim");
+    p["result"] = json!("Command exited with code 0.");
+    verify::post_tool(&p, Harness::Agy);
+    assert!(!safebash::check(&p).is_block());
+}
+
+#[test]
+fn changed_vitest_runs_before_the_full_suite() {
+    if !isolated("changed_vitest_runs_before_the_full_suite") {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let d = TempDir::new().unwrap();
+    let r = repo(d.path(), "repo");
+    env::set_current_dir(&r).unwrap();
+    fs::write(
+        "package.json",
+        r#"{"scripts":{"test":"vitest run --root ."}}"#,
+    )
+    .unwrap();
+    let npm = d.path().join("npm");
+    fs::write(
+        &npm,
+        "#!/bin/sh\necho \"$*\" >> ../calls\nif [ -f ../fail ] && [ $# -gt 1 ]; then exit 7; fi\n",
+    )
+    .unwrap();
+    fs::set_permissions(&npm, fs::Permissions::from_mode(0o755)).unwrap();
+    // This test runs in its own process.
+    unsafe {
+        env::set_var(
+            "PATH",
+            format!("{}:{}", d.path().display(), env::var("PATH").unwrap()),
+        );
+        env::set_var("CODEX_THREAD_ID", "focus");
+    }
+    let p = json!({"cwd":r,"session_id":"focus"});
+    gitguard::baseline(&p);
+    edits(&r, "changed");
+    let args = ["npm".to_owned(), "test".to_owned()];
+    fs::write("../fail", "").unwrap();
+    assert_eq!(verify::run_check(&args), 7);
+    assert!(blocked(&p));
+    fs::remove_file("../fail").unwrap();
+    assert_eq!(verify::run_check(&args), 0);
+    assert_eq!(
+        fs::read_to_string("../calls").unwrap(),
+        "test -- --changed --passWithNoTests\ntest -- --changed --passWithNoTests\ntest\n"
+    );
+    assert!(!blocked(&p));
+    for tool in ["cargo", "pytest"] {
+        std::os::unix::fs::symlink(&npm, d.path().join(tool)).unwrap();
+    }
+    fs::create_dir("tests").unwrap();
+    fs::write("tests/check.rs", "").unwrap();
+    fs::write("tests/test_check.py", "").unwrap();
+    fs::write("../calls", "").unwrap();
+    for cmd in [
+        "npm test -- --maxWorkers=3",
+        "cargo test --locked",
+        "pytest",
+        "pytest tests/test_check.py",
+    ] {
+        assert_eq!(
+            verify::run_check(
+                &cmd.split_whitespace()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            ),
+            0
+        );
+    }
+    assert_eq!(
+        fs::read_to_string("../calls").unwrap(),
+        "test -- --maxWorkers=3 --changed --passWithNoTests\ntest -- --maxWorkers=3\ntest --locked --test check\ntest --locked\n./tests/test_check.py\n\ntests/test_check.py\n"
+    );
+}
